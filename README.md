@@ -1,12 +1,18 @@
-# OpenQiara mobile application
+# OpenQiara App
 
-Application mobile à utiliser avec le materiel d'alarme Qiara dont le firmware a été customisé avec openqiara : https://github.com/Caligone/openqiara
+Application mobile dédiée au pilotage du matériel d'alarme Qiara équipé du firmware personnalisé [OpenQiara](https://github.com/Caligone/openqiara).
 
-# Objectif
+## Objectif
 
-Reconstruire un ecosysteme simple permettant au grand public de remettre en service son matériel Qiara avec l'installation :
+Reconstruire un écosystème simple et accessible au grand public afin de remettre en service son matériel Qiara, **sans aucune infrastructure supplémentaire** (ni serveur local, ni box domotique).
 
-- d'OpenQiara
-- et de l'application mobile OpenQiara APP
+La remise en route repose uniquement sur deux éléments :
+* L'installation d'**OpenQiara** sur la caméra.
+* L'installation de l'application mobile **OpenQiara App** sur le smartphone.
 
-sans besoin supplémentaire de serveur HomeAssistant, broker MQTT, reverseproxy, ...
+Pour un déploiement plus avancé, OpenQiara offre toute sa flexibilité : des interfaces permettent d'intégrer le matériel à des plateformes domotiques telles que **Home Assistant**, **HomeKit** et d'autres écosystèmes compatibles.
+
+
+## Design
+
+L'applciation repose sur le design du portail web embarqué d'OpenQiara pour une expérience utilisateur cohérente.
