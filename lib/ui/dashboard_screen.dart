@@ -2,7 +2,6 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:media_kit/media_kit.dart';
 import 'package:media_kit_video/media_kit_video.dart';
-import '../models/openqiara_models.dart';
 import '../providers/app_providers.dart';
 import '../services/openqiara_client.dart';
 import 'fullscreen_camera_screen.dart';
@@ -251,6 +250,34 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen>
                   appState.connection == ConnectionStatus.unconfigured
                       ? null
                       : notifier.setCameraNightAllowed,
+              onToggleManualShutter:
+                  appState.connection == ConnectionStatus.unconfigured
+                      ? null
+                      : notifier.setCameraManualShutter,
+              onOpenShutter:
+                  appState.connection == ConnectionStatus.unconfigured
+                      ? null
+                      : () async {
+                          final ok = await notifier.setShutter(open: true);
+                          if (!ok) {
+                            throw StateError(
+                              ref.read(openQiaraProvider).lastMessage ??
+                                  'Échec d\'ouverture du cache objectif.',
+                            );
+                          }
+                        },
+              onCloseShutter:
+                  appState.connection == ConnectionStatus.unconfigured
+                      ? null
+                      : () async {
+                          final ok = await notifier.setShutter(open: false);
+                          if (!ok) {
+                            throw StateError(
+                              ref.read(openQiaraProvider).lastMessage ??
+                                  'Échec de fermeture du cache objectif.',
+                            );
+                          }
+                        },
             ),
           ),
           ...appState.sensors.map(

@@ -361,10 +361,18 @@ class OpenQiaraNotifier extends Notifier<OpenQiaraState> {
         ? data['shutter_follows'] as String
         : current.shutterFollows;
 
+    bool? rememberedNightAllowed = current.rememberedNightAllowed;
+    if (shutterFollows == 'away') {
+      rememberedNightAllowed = true;
+    } else if (shutterFollows == 'all') {
+      rememberedNightAllowed = false;
+    }
+
     return CameraSensorState(
       motion: motion,
       shutterOpen: shutterOpen,
       shutterFollows: shutterFollows,
+      rememberedNightAllowed: rememberedNightAllowed,
     );
   }
 
@@ -385,8 +393,40 @@ class OpenQiaraNotifier extends Notifier<OpenQiaraState> {
     final mode = allowed ? 'away' : 'all';
     await _client!.setShutterFollows(mode);
     state = state.copyWith(
-      camera: state.camera.copyWith(shutterFollows: mode),
+      camera: state.camera.copyWith(
+        shutterFollows: mode,
+        rememberedNightAllowed: allowed,
+      ),
     );
+  }
+
+  Future<void> setCameraManualShutter(bool manual) async {
+    if (_client == null) {
+      throw StateError('Serveur OpenQiara non configuré.');
+    }
+    if (manual) {
+      final remembered = state.camera.shutterFollows == 'away' ||
+              state.camera.shutterFollows == 'all'
+          ? state.camera.nightAllowed
+          : (state.camera.rememberedNightAllowed ?? true);
+      await _client!.setShutterFollows('none');
+      state = state.copyWith(
+        camera: state.camera.copyWith(
+          shutterFollows: 'none',
+          rememberedNightAllowed: remembered,
+        ),
+      );
+    } else {
+      final nightAllowed = state.camera.nightAllowed;
+      final mode = nightAllowed ? 'away' : 'all';
+      await _client!.setShutterFollows(mode);
+      state = state.copyWith(
+        camera: state.camera.copyWith(
+          shutterFollows: mode,
+          rememberedNightAllowed: nightAllowed,
+        ),
+      );
+    }
   }
 
   Future<bool> startCameraStream() async {

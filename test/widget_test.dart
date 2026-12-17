@@ -288,8 +288,18 @@ void main() {
 
   test('CameraSensorState mappe shutter_follows vers nightAllowed', () {
     expect(const CameraSensorState(shutterFollows: 'away').nightAllowed, isTrue);
+    expect(const CameraSensorState(shutterFollows: 'away').isManualShutter, isFalse);
     expect(const CameraSensorState(shutterFollows: 'none').nightAllowed, isTrue);
+    expect(const CameraSensorState(shutterFollows: 'none').isManualShutter, isTrue);
+    expect(
+      const CameraSensorState(
+        shutterFollows: 'none',
+        rememberedNightAllowed: false,
+      ).nightAllowed,
+      isFalse,
+    );
     expect(const CameraSensorState(shutterFollows: 'all').nightAllowed, isFalse);
+    expect(const CameraSensorState(shutterFollows: 'all').isManualShutter, isFalse);
 
     const active = CameraSensorState(
       motion: true,
@@ -337,10 +347,14 @@ void main() {
     );
   });
 
-  testWidgets('CameraSensorCard affiche mouvement/cache sans batterie et gère mode nuit', (
+  testWidgets('CameraSensorCard affiche mouvement/cache sans batterie et gère mode nuit et mode manuel', (
     WidgetTester tester,
   ) async {
-    bool? toggled;
+    bool? nightToggled;
+    bool? manualToggled;
+    bool opened = false;
+    bool closed = false;
+
     await tester.pumpWidget(
       MaterialApp(
         home: Scaffold(
@@ -350,7 +364,10 @@ void main() {
               shutterOpen: false,
               shutterFollows: 'away',
             ),
-            onToggleNightAllowed: (v) async => toggled = v,
+            onToggleNightAllowed: (v) async => nightToggled = v,
+            onToggleManualShutter: (v) async => manualToggled = v,
+            onOpenShutter: () async => opened = true,
+            onCloseShutter: () async => closed = true,
           ),
         ),
       ),
@@ -365,11 +382,71 @@ void main() {
     await tester.tap(find.text('Caméra'));
     await tester.pumpAndSettle();
 
-    final checkbox = tester.widget<Checkbox>(find.byType(Checkbox));
-    expect(checkbox.value, isTrue);
+    final checkboxesAuto = tester.widgetList<Checkbox>(find.byType(Checkbox)).toList();
+    expect(checkboxesAuto.length, 2);
+    expect(checkboxesAuto[0].value, isTrue);
+    expect(checkboxesAuto[0].onChanged, isNotNull);
+    expect(checkboxesAuto[1].value, isFalse);
+    expect(checkboxesAuto[1].onChanged, isNotNull);
+
+    // En mode auto, Ouvrir et Fermer sont grisés (désactivés)
+    final openBtnAuto = tester.widget<OutlinedButton>(
+      find.widgetWithText(OutlinedButton, 'Ouvrir'),
+    );
+    final closeBtnAuto = tester.widget<OutlinedButton>(
+      find.widgetWithText(OutlinedButton, 'Fermer'),
+    );
+    expect(openBtnAuto.onPressed, isNull);
+    expect(closeBtnAuto.onPressed, isNull);
 
     await tester.tap(find.text('Autoriser en mode nuit'));
     await tester.pumpAndSettle();
-    expect(toggled, isFalse);
+    expect(nightToggled, isFalse);
+
+    await tester.tap(find.text('Mode manuel du cache objectif'));
+    await tester.pumpAndSettle();
+    expect(manualToggled, isTrue);
+
+    // Passe en mode manuel (shutter_follows == 'none')
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: CameraSensorCard(
+            camera: const CameraSensorState(
+              motion: false,
+              shutterOpen: false,
+              shutterFollows: 'none',
+              rememberedNightAllowed: false,
+            ),
+            onToggleNightAllowed: (v) async => nightToggled = v,
+            onToggleManualShutter: (v) async => manualToggled = v,
+            onOpenShutter: () async => opened = true,
+            onCloseShutter: () async => closed = true,
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    final checkboxesManual =
+        tester.widgetList<Checkbox>(find.byType(Checkbox)).toList();
+    // Autoriser en mode nuit est grisé, Mode manuel est coché
+    expect(checkboxesManual[0].value, isFalse);
+    expect(checkboxesManual[0].onChanged, isNull);
+    expect(checkboxesManual[1].value, isTrue);
+    expect(checkboxesManual[1].onChanged, isNotNull);
+
+    // Ouvrir et Fermer sont actifs
+    await tester.tap(find.widgetWithText(OutlinedButton, 'Ouvrir'));
+    await tester.pumpAndSettle();
+    expect(opened, isTrue);
+
+    await tester.tap(find.widgetWithText(OutlinedButton, 'Fermer'));
+    await tester.pumpAndSettle();
+    expect(closed, isTrue);
+
+    await tester.tap(find.text('Mode manuel du cache objectif'));
+    await tester.pumpAndSettle();
+    expect(manualToggled, isFalse);
   });
 }

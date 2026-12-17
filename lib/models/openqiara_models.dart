@@ -242,17 +242,27 @@ class CameraSensorState {
   final bool? motion;
   final bool? shutterOpen;
   final String? shutterFollows;
+  final bool? rememberedNightAllowed;
 
   const CameraSensorState({
     this.motion,
     this.shutterOpen,
     this.shutterFollows,
+    this.rememberedNightAllowed,
   });
 
+  bool get isManualShutter => shutterFollows == 'none';
+
   /// "Autoriser en mode nuit" :
-  /// coché si shutter_follows == "away" ou "none", décoché si "all".
-  bool get nightAllowed =>
-      shutterFollows == 'away' || shutterFollows == 'none';
+  /// - "away" -> coché
+  /// - "all" -> décoché
+  /// - "none" -> conserve la valeur précédente (ou coché par défaut)
+  bool get nightAllowed {
+    if (shutterFollows == 'away') return true;
+    if (shutterFollows == 'all') return false;
+    if (shutterFollows == 'none') return rememberedNightAllowed ?? true;
+    return false;
+  }
 
   String get motionLabel {
     if (motion == true) return 'Mouvement détecté';
@@ -280,11 +290,14 @@ class CameraSensorState {
     bool? motion,
     bool? shutterOpen,
     String? shutterFollows,
+    bool? rememberedNightAllowed,
   }) {
     return CameraSensorState(
       motion: motion ?? this.motion,
       shutterOpen: shutterOpen ?? this.shutterOpen,
       shutterFollows: shutterFollows ?? this.shutterFollows,
+      rememberedNightAllowed:
+          rememberedNightAllowed ?? this.rememberedNightAllowed,
     );
   }
 }
