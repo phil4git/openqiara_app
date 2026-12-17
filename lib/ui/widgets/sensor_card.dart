@@ -9,6 +9,7 @@ class SensorCard extends StatefulWidget {
   final Future<void> Function(bool value) onToggleInstant;
   final Future<void> Function(String newLabel) onRename;
   final Future<void> Function() onDelete;
+  final Future<void> Function()? onTestSiren;
 
   const SensorCard({
     super.key,
@@ -17,6 +18,7 @@ class SensorCard extends StatefulWidget {
     required this.onToggleInstant,
     required this.onRename,
     required this.onDelete,
+    this.onTestSiren,
   });
 
   @override
@@ -119,6 +121,21 @@ class _SensorCardState extends State<SensorCard> {
     await _runAction(widget.onDelete);
   }
 
+  Future<void> _testSiren() async {
+    final handler = widget.onTestSiren;
+    if (handler == null) return;
+    await _runAction(() async {
+      await handler();
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('Test de la sirène lancé (son discret).'),
+          ),
+        );
+      }
+    });
+  }
+
   @override
   Widget build(BuildContext context) {
     final s = widget.sensor;
@@ -147,6 +164,7 @@ class _SensorCardState extends State<SensorCard> {
     final batteryText = s.isBatteryLow
         ? 'Pile faible · ${s.batteryLabel}'
         : 'Batterie · ${s.batteryLabel}';
+    final isSiren = s.type.toUpperCase() == 'SRN';
 
     return Card(
       margin: EdgeInsets.zero,
@@ -273,28 +291,52 @@ class _SensorCardState extends State<SensorCard> {
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
                   Divider(height: 1, color: dividerColor),
-                  const SizedBox(height: 8),
-                  _SensorOptionCheckbox(
-                    value: s.nightAllowed,
-                    title: 'Autoriser en mode nuit',
-                    subtitle: 'Ne déclenche pas l\'alarme en mode nuit',
-                    enabled: !_busy,
-                    onChanged: (next) =>
-                        _runAction(() => widget.onToggleNightAllowed(next)),
-                  ),
-                  const SizedBox(height: 6),
-                  _SensorOptionCheckbox(
-                    value: s.instant,
-                    title: 'Déclenchement instantané',
-                    subtitle:
-                        'Sonne sans délai d\'entrée, pour une fenêtre par exemple',
-                    enabled: !_busy,
-                    onChanged: (next) =>
-                        _runAction(() => widget.onToggleInstant(next)),
-                  ),
+                  if (!isSiren) ...[
+                    const SizedBox(height: 8),
+                    _SensorOptionCheckbox(
+                      value: s.nightAllowed,
+                      title: 'Autoriser en mode nuit',
+                      subtitle: 'Ne déclenche pas l\'alarme en mode nuit',
+                      enabled: !_busy,
+                      onChanged: (next) =>
+                          _runAction(() => widget.onToggleNightAllowed(next)),
+                    ),
+                    const SizedBox(height: 6),
+                    _SensorOptionCheckbox(
+                      value: s.instant,
+                      title: 'Déclenchement instantané',
+                      subtitle:
+                          'Sonne sans délai d\'entrée, pour une fenêtre par exemple',
+                      enabled: !_busy,
+                      onChanged: (next) =>
+                          _runAction(() => widget.onToggleInstant(next)),
+                    ),
+                  ],
                   const SizedBox(height: 12),
-                  Row(
+                  Wrap(
+                    spacing: 10,
+                    runSpacing: 8,
                     children: [
+                      if (isSiren)
+                        OutlinedButton(
+                          onPressed: (_busy || widget.onTestSiren == null)
+                              ? null
+                              : _testSiren,
+                          style: OutlinedButton.styleFrom(
+                            minimumSize: const Size(0, 40),
+                            padding: const EdgeInsets.symmetric(horizontal: 16),
+                            backgroundColor: buttonBg,
+                            foregroundColor: scheme.primary,
+                            side: BorderSide(color: buttonBorderColor),
+                            shape: RoundedRectangleBorder(
+                              borderRadius: BorderRadius.circular(10),
+                            ),
+                          ),
+                          child: const Text(
+                            'Tester la sirène',
+                            style: TextStyle(fontWeight: FontWeight.w700),
+                          ),
+                        ),
                       OutlinedButton(
                         onPressed: _busy ? null : _showRenameDialog,
                         style: OutlinedButton.styleFrom(
@@ -312,7 +354,6 @@ class _SensorCardState extends State<SensorCard> {
                           style: TextStyle(fontWeight: FontWeight.w700),
                         ),
                       ),
-                      const SizedBox(width: 10),
                       OutlinedButton(
                         onPressed: _busy ? null : _showDeleteDialog,
                         style: OutlinedButton.styleFrom(

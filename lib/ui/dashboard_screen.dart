@@ -1,3 +1,4 @@
+import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:media_kit/media_kit.dart';
@@ -49,6 +50,8 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen>
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     final notifier = ref.read(openQiaraProvider.notifier);
+    final keepSseInBackground = Platform.isAndroid &&
+        (ref.read(settingsProvider).valueOrNull?.backgroundMonitoring ?? true);
 
     switch (state) {
       case AppLifecycleState.paused:
@@ -58,11 +61,24 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen>
           _player.pause();
           if (mounted) setState(() => _videoStatus = 'En pause (arrière-plan)');
         }
-        notifier.pauseForBackground();
+        if (!keepSseInBackground) {
+          notifier.pauseForBackground();
+        }
         break;
 
       case AppLifecycleState.resumed:
-        notifier.resumeFromBackground();
+        if (!keepSseInBackground) {
+          notifier.resumeFromBackground();
+        } else {
+          final conn = ref.read(openQiaraProvider).connection;
+          if (conn == ConnectionStatus.paused ||
+              conn == ConnectionStatus.reconnecting) {
+            notifier.forceReconnect();
+          } else if (conn == ConnectionStatus.connected) {
+            notifier.refreshSensors();
+            notifier.refreshAlarmConfig();
+          }
+        }
         if (_wasPlayingBeforeBackground) {
           _wasPlayingBeforeBackground = false;
           _player.play();
@@ -292,6 +308,9 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen>
                 onRename: (newLabel) =>
                     notifier.updateSensor(s.id, label: newLabel),
                 onDelete: () => notifier.deleteSensor(s.id),
+                onTestSiren: s.type.toUpperCase() == 'SRN'
+                    ? notifier.testSiren
+                    : null,
               ),
             ),
           ),

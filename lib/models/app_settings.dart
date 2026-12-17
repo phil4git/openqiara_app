@@ -2,17 +2,20 @@ class AppSettings {
   final String baseUrl;
   final String adminPassword;
   final String streamUrl;
+  final bool backgroundMonitoring;
 
   const AppSettings({
     required this.baseUrl,
     required this.adminPassword,
     required this.streamUrl,
+    this.backgroundMonitoring = true,
   });
 
   const AppSettings.empty()
       : baseUrl = '',
         adminPassword = '',
-        streamUrl = '';
+        streamUrl = '',
+        backgroundMonitoring = true;
 
   bool get isConfigured => baseUrl.trim().isNotEmpty;
 
@@ -28,11 +31,13 @@ class AppSettings {
     String? baseUrl,
     String? adminPassword,
     String? streamUrl,
+    bool? backgroundMonitoring,
   }) {
     return AppSettings(
       baseUrl: baseUrl ?? this.baseUrl,
       adminPassword: adminPassword ?? this.adminPassword,
       streamUrl: streamUrl ?? this.streamUrl,
+      backgroundMonitoring: backgroundMonitoring ?? this.backgroundMonitoring,
     );
   }
 }

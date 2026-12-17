@@ -4,6 +4,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:openqiara_app/models/app_settings.dart';
 import 'package:openqiara_app/models/openqiara_models.dart';
 import 'package:openqiara_app/providers/app_providers.dart';
+import 'package:openqiara_app/services/notification_service.dart';
 import 'package:openqiara_app/services/settings_storage.dart';
 import 'package:openqiara_app/ui/settings_screen.dart';
 import 'package:openqiara_app/ui/widgets/alarm_card.dart';
@@ -24,6 +25,36 @@ class _FakeSettingsStorage extends SettingsStorage {
   @override
   Future<void> clear() async {
     _stored = const AppSettings.empty();
+  }
+}
+
+class _FakeOpenQiaraNotifier extends OpenQiaraNotifier {
+  bool? lastAutoUpdate;
+  String? lastNewPassword;
+  bool rebooted = false;
+
+  @override
+  OpenQiaraState build() {
+    return const OpenQiaraState(
+      connection: ConnectionStatus.connected,
+      autoUpdateEnabled: false,
+    );
+  }
+
+  @override
+  Future<void> setAutoUpdate(bool enabled) async {
+    lastAutoUpdate = enabled;
+    state = state.copyWith(autoUpdateEnabled: enabled);
+  }
+
+  @override
+  Future<void> changeAdminPassword(String newPassword) async {
+    lastNewPassword = newPassword;
+  }
+
+  @override
+  Future<void> rebootCamera() async {
+    rebooted = true;
   }
 }
 
@@ -286,6 +317,51 @@ void main() {
     expect(deleted, isTrue);
   });
 
+  testWidgets('SensorCard pour une Sirène masque les 2 cases et affiche Tester la sirène', (
+    WidgetTester tester,
+  ) async {
+    bool sirenTested = false;
+
+    final siren = Sensor.fromJson({
+      'id': 6,
+      'type': 'SRN',
+      'label': 'Sirène intérieure',
+      'night_allowed': false,
+      'instant': false,
+      'battery': 85,
+      'reachable': true,
+      'siren_state': 'off',
+    });
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: SensorCard(
+            sensor: siren,
+            onToggleNightAllowed: (_) async {},
+            onToggleInstant: (_) async {},
+            onRename: (_) async {},
+            onDelete: () async {},
+            onTestSiren: () async => sirenTested = true,
+          ),
+        ),
+      ),
+    );
+
+    await tester.tap(find.text('Sirène intérieure'));
+    await tester.pumpAndSettle();
+
+    expect(find.text('Autoriser en mode nuit'), findsNothing);
+    expect(find.text('Déclenchement instantané'), findsNothing);
+    expect(find.text('Tester la sirène'), findsOneWidget);
+    expect(find.text('Renommer'), findsOneWidget);
+    expect(find.text('Supprimer'), findsOneWidget);
+
+    await tester.tap(find.text('Tester la sirène'));
+    await tester.pumpAndSettle();
+    expect(sirenTested, isTrue);
+  });
+
   test('CameraSensorState mappe shutter_follows vers nightAllowed', () {
     expect(const CameraSensorState(shutterFollows: 'away').nightAllowed, isTrue);
     expect(const CameraSensorState(shutterFollows: 'away').isManualShutter, isFalse);
@@ -448,5 +524,198 @@ void main() {
     await tester.tap(find.text('Mode manuel du cache objectif'));
     await tester.pumpAndSettle();
     expect(manualToggled, isFalse);
+  });
+
+  group('buildAlarmNotification', () {
+    final sensors = [
+      Sensor.fromJson({
+        'id': 23,
+        'type': 'DWS',
+        'label': 'Porte d\'entrée',
+        'night_allowed': false,
+        'instant': false,
+      }),
+    ];
+
+    test('ne notifie pas sur l\'état initial ni sur état identique ou transitoire', () {
+      expect(
+        buildAlarmNotification(
+          previous: null,
+          next: const AlarmStatus(state: AlarmStateValue.disarmed),
+          sensors: sensors,
+        ),
+        isNull,
+      );
+      expect(
+        buildAlarmNotification(
+          previous: const AlarmStatus(state: AlarmStateValue.armedAway),
+          next: const AlarmStatus(state: AlarmStateValue.armedAway),
+          sensors: sensors,
+        ),
+        isNull,
+      );
+      expect(
+        buildAlarmNotification(
+          previous: const AlarmStatus(state: AlarmStateValue.armedAway),
+          next: const AlarmStatus(state: AlarmStateValue.pending),
+          sensors: sensors,
+        ),
+        isNull,
+      );
+      expect(
+        buildAlarmNotification(
+          previous: const AlarmStatus(state: AlarmStateValue.disarmed),
+          next: const AlarmStatus(state: AlarmStateValue.arming),
+          sensors: sensors,
+        ),
+        isNull,
+      );
+    });
+
+    test('notifie en priorité urgente sur déclenchement avec le nom du capteur', () {
+      final triggeredKnown = buildAlarmNotification(
+        previous: const AlarmStatus(state: AlarmStateValue.armedAway),
+        next: const AlarmStatus(
+          state: AlarmStateValue.triggered,
+          triggeredBy: '23',
+        ),
+        sensors: sensors,
+      );
+      expect(triggeredKnown, isNotNull);
+      expect(triggeredKnown!.isUrgent, isTrue);
+      expect(triggeredKnown.title, 'Alarme déclenchée !');
+      expect(triggeredKnown.body, 'Déclenchée par : Porte d\'entrée');
+
+      final triggeredUnknownId = buildAlarmNotification(
+        previous: const AlarmStatus(state: AlarmStateValue.armedAway),
+        next: const AlarmStatus(
+          state: AlarmStateValue.triggered,
+          triggeredBy: '99',
+        ),
+        sensors: sensors,
+      );
+      expect(triggeredUnknownId!.body, 'Déclenchée par : Capteur 99');
+
+      final triggeredNoSource = buildAlarmNotification(
+        previous: const AlarmStatus(state: AlarmStateValue.armedAway),
+        next: const AlarmStatus(state: AlarmStateValue.triggered),
+        sensors: sensors,
+      );
+      expect(triggeredNoSource!.isUrgent, isTrue);
+      expect(triggeredNoSource.body, contains('Intrusion détectée'));
+    });
+
+    test('notifie les changements de mode disarmed, armed_night et armed_away', () {
+      final armedNight = buildAlarmNotification(
+        previous: const AlarmStatus(state: AlarmStateValue.disarmed),
+        next: const AlarmStatus(state: AlarmStateValue.armedNight),
+        sensors: sensors,
+      );
+      expect(armedNight, isNotNull);
+      expect(armedNight!.isUrgent, isFalse);
+      expect(armedNight.title, 'Alarme armée · nuit');
+
+      final armedAway = buildAlarmNotification(
+        previous: const AlarmStatus(state: AlarmStateValue.disarmed),
+        next: const AlarmStatus(state: AlarmStateValue.armedAway),
+        sensors: sensors,
+      );
+      expect(armedAway!.isUrgent, isFalse);
+      expect(armedAway.title, 'Alarme armée · total');
+
+      final disarmed = buildAlarmNotification(
+        previous: const AlarmStatus(state: AlarmStateValue.armedAway),
+        next: const AlarmStatus(state: AlarmStateValue.disarmed),
+        sensors: sensors,
+      );
+      expect(disarmed!.isUrgent, isFalse);
+      expect(disarmed.title, 'Alarme désarmée');
+    });
+  });
+
+  test('openQiaraProvider gère le chargement asynchrone de settingsProvider sans erreur Riverpod', () async {
+    final container = ProviderContainer(
+      overrides: [
+        settingsStorageProvider.overrideWithValue(_FakeSettingsStorage()),
+      ],
+    );
+    addTearDown(container.dispose);
+
+    // Lecture initiale pendant que settingsProvider est encore en AsyncLoading
+    final sub = container.listen(openQiaraProvider, (_, __) {});
+    addTearDown(sub.close);
+
+    // Laisse settingsProvider résoudre AsyncData -> déclenche onDispose puis rebuild
+    await container.read(settingsProvider.future);
+    await Future<void>.delayed(Duration.zero);
+
+    expect(
+      container.read(openQiaraProvider).connection,
+      ConnectionStatus.unconfigured,
+    );
+  });
+
+  testWidgets('SettingsForm gère auto-update, changement mot de passe admin et redémarrage', (
+    WidgetTester tester,
+  ) async {
+    late _FakeOpenQiaraNotifier fakeNotifier;
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [
+          settingsStorageProvider.overrideWithValue(_FakeSettingsStorage()),
+          openQiaraProvider.overrideWith(() {
+            fakeNotifier = _FakeOpenQiaraNotifier();
+            return fakeNotifier;
+          }),
+        ],
+        child: const MaterialApp(home: Scaffold(body: SettingsForm())),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    // Défile jusqu'à la carte Caméra & système
+    await tester.drag(find.byType(ListView), const Offset(0, -400));
+    await tester.pumpAndSettle();
+
+    // 1. Checkbox mises à jour automatiques
+    expect(find.text('Activer les mises à jour automatiques'), findsOneWidget);
+    await tester.tap(find.text('Activer les mises à jour automatiques'));
+    await tester.pumpAndSettle();
+    expect(fakeNotifier.lastAutoUpdate, isTrue);
+
+    // 2. Dialogue changer le mot de passe admin
+    await tester.tap(find.text('Changer le mot de passe admin'));
+    await tester.pumpAndSettle();
+    expect(find.text('Nouveau mot de passe admin'), findsOneWidget);
+    expect(find.text('Confirmation'), findsOneWidget);
+    expect(find.text('Annuler'), findsOneWidget);
+    expect(find.text('Confirmer'), findsOneWidget);
+
+    // Validation mot de passe trop court / non concordant
+    final dialogFields = find.descendant(
+      of: find.byType(AlertDialog),
+      matching: find.byType(TextFormField),
+    );
+    await tester.enterText(dialogFields.at(0), 'short');
+    await tester.enterText(dialogFields.at(1), 'other');
+    await tester.tap(find.text('Confirmer'));
+    await tester.pump();
+    expect(find.text('Minimum 8 caractères requis.'), findsOneWidget);
+    expect(find.text('Les mots de passe ne correspondent pas.'), findsOneWidget);
+
+    // Soumission valide
+    await tester.enterText(dialogFields.at(0), 'MonSuperMdp2026');
+    await tester.enterText(dialogFields.at(1), 'MonSuperMdp2026');
+    await tester.tap(find.text('Confirmer'));
+    await tester.pumpAndSettle();
+    expect(fakeNotifier.lastNewPassword, 'MonSuperMdp2026');
+
+    // 3. Redémarrer la caméra avec confirmation
+    await tester.tap(find.text('Redémarrer la caméra'));
+    await tester.pumpAndSettle();
+    expect(find.text('Redémarrer la caméra ?'), findsOneWidget);
+    await tester.tap(find.widgetWithText(FilledButton, 'Redémarrer'));
+    await tester.pumpAndSettle();
+    expect(fakeNotifier.rebooted, isTrue);
   });
 }

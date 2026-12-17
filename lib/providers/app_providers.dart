@@ -5,11 +5,16 @@ import 'package:dio/dio.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../models/app_settings.dart';
 import '../models/openqiara_models.dart';
+import '../services/notification_service.dart';
 import '../services/openqiara_client.dart';
 import '../services/settings_storage.dart';
 
 final settingsStorageProvider = Provider<SettingsStorage>(
   (ref) => SettingsStorage(),
+);
+
+final notificationServiceProvider = Provider<NotificationService>(
+  (ref) => NotificationService.instance,
 );
 
 /// Charge et persiste la configuration dans flutter_secure_storage
@@ -42,6 +47,7 @@ class OpenQiaraState {
   final AlarmStatus? alarm;
   final List<Sensor> sensors;
   final CameraSensorState camera;
+  final bool? autoUpdateEnabled;
   final bool commandInProgress;
   final String? lastMessage;
 
@@ -51,6 +57,7 @@ class OpenQiaraState {
     this.alarm,
     this.sensors = const [],
     this.camera = const CameraSensorState(),
+    this.autoUpdateEnabled,
     this.commandInProgress = false,
     this.lastMessage,
   });
@@ -61,6 +68,7 @@ class OpenQiaraState {
     AlarmStatus? alarm,
     List<Sensor>? sensors,
     CameraSensorState? camera,
+    bool? autoUpdateEnabled,
     bool? commandInProgress,
     String? lastMessage,
   }) {
@@ -70,6 +78,7 @@ class OpenQiaraState {
       alarm: alarm ?? this.alarm,
       sensors: sensors ?? this.sensors,
       camera: camera ?? this.camera,
+      autoUpdateEnabled: autoUpdateEnabled ?? this.autoUpdateEnabled,
       commandInProgress: commandInProgress ?? this.commandInProgress,
       lastMessage: lastMessage ?? this.lastMessage,
     );
@@ -85,17 +94,29 @@ class OpenQiaraNotifier extends Notifier<OpenQiaraState> {
   int _retryAttempt = 0;
   int _sessionGen = 0;
   bool _isBackgrounded = false;
+  bool _backgroundMonitoringEnabled = true;
+  AlarmStatus? _lastAlarmBaseline;
+  NotificationService? _notifications;
 
   @override
   OpenQiaraState build() {
-    ref.onDispose(_teardown);
+    final notifications = ref.read(notificationServiceProvider);
+    _notifications = notifications;
+
+    ref.onDispose(() {
+      _teardown();
+      notifications.stopMonitorService();
+    });
 
     final settingsAsync = ref.watch(settingsProvider);
     final settings = settingsAsync.valueOrNull;
 
     _teardown();
+    _lastAlarmBaseline = null;
 
     if (settings == null || !settings.isConfigured) {
+      _backgroundMonitoringEnabled = false;
+      Future.microtask(notifications.stopMonitorService);
       return const OpenQiaraState(
         connection: ConnectionStatus.unconfigured,
         lastMessage: 'Configurez l\'URL OpenQiara dans les paramètres.',
@@ -104,9 +125,22 @@ class OpenQiaraNotifier extends Notifier<OpenQiaraState> {
 
     _client = OpenQiaraClient(settings);
     _isBackgrounded = false;
+    _backgroundMonitoringEnabled = settings.backgroundMonitoring;
     final gen = ++_sessionGen;
 
-    Future.microtask(() => _startSession(gen));
+    Future.microtask(() async {
+      await notifications.requestPermissions();
+      if (gen != _sessionGen) return;
+      if (_backgroundMonitoringEnabled) {
+        await notifications.startOrUpdateMonitorService(
+          text: 'Connexion au serveur OpenQiara...',
+        );
+      } else {
+        await notifications.stopMonitorService();
+      }
+      if (gen != _sessionGen) return;
+      await _startSession(gen);
+    });
 
     return const OpenQiaraState(
       connection: ConnectionStatus.connecting,
@@ -116,8 +150,10 @@ class OpenQiaraNotifier extends Notifier<OpenQiaraState> {
 
   Future<void> _startSession(int gen) async {
     await Future.wait([
+      refreshAlarm(silent: _lastAlarmBaseline == null),
       refreshSensors(),
       refreshAlarmConfig(),
+      refreshUpdateConfig(),
     ]);
     if (gen != _sessionGen) return;
     await _connectSse(gen);
@@ -138,6 +174,7 @@ class OpenQiaraNotifier extends Notifier<OpenQiaraState> {
         connection: ConnectionStatus.connected,
         lastMessage: 'Flux SSE actif (/api/v1/events).',
       );
+      _syncMonitorServiceBanner();
 
       _sseSub = stream.listen(
         (msg) => _onSseMessage(gen, msg),
@@ -177,7 +214,7 @@ class OpenQiaraNotifier extends Notifier<OpenQiaraState> {
           break;
         case 'alarm':
           if (decoded is Map<String, dynamic>) {
-            state = state.copyWith(alarm: AlarmStatus.fromJson(decoded));
+            _handleAlarmUpdate(AlarmStatus.fromJson(decoded));
           }
           break;
         case 'sensor':
@@ -219,6 +256,7 @@ class OpenQiaraNotifier extends Notifier<OpenQiaraState> {
       connection: ConnectionStatus.reconnecting,
       lastMessage: '$reason — Nouvelle tentative dans ${seconds}s...',
     );
+    _syncMonitorServiceBanner();
 
     _reconnectTimer?.cancel();
     _reconnectTimer = Timer(Duration(seconds: seconds), () {
@@ -268,6 +306,47 @@ class OpenQiaraNotifier extends Notifier<OpenQiaraState> {
     _startSession(gen);
   }
 
+  void _handleAlarmUpdate(AlarmStatus nextAlarm, {bool silent = false}) {
+    final payload = silent
+        ? null
+        : buildAlarmNotification(
+            previous: _lastAlarmBaseline,
+            next: nextAlarm,
+            sensors: state.sensors,
+          );
+    _lastAlarmBaseline = nextAlarm;
+    state = state.copyWith(alarm: nextAlarm);
+    _syncMonitorServiceBanner();
+    if (payload != null) {
+      _notifications?.showAlarmNotification(payload);
+    }
+  }
+
+  void _syncMonitorServiceBanner() {
+    if (!_backgroundMonitoringEnabled) return;
+    final statusText = switch (state.connection) {
+      ConnectionStatus.connected =>
+        'Surveillance active • ${state.alarm?.state.label ?? "Connecté"}',
+      ConnectionStatus.reconnecting => 'Reconnexion à OpenQiara...',
+      ConnectionStatus.connecting => 'Connexion à OpenQiara...',
+      ConnectionStatus.paused => 'Surveillance en pause',
+      ConnectionStatus.unconfigured => 'Non configuré',
+    };
+    _notifications?.startOrUpdateMonitorService(text: statusText);
+  }
+
+  Future<void> refreshAlarm({bool silent = false}) async {
+    if (_client == null) return;
+    try {
+      final alarm = await _client!.fetchAlarm();
+      if (alarm != null) {
+        _handleAlarmUpdate(alarm, silent: silent);
+      }
+    } on DioException catch (e) {
+      state = state.copyWith(lastMessage: OpenQiaraClient.formatDioError(e));
+    }
+  }
+
   Future<void> refreshSensors() async {
     if (_client == null) return;
     try {
@@ -313,6 +392,51 @@ class OpenQiaraNotifier extends Notifier<OpenQiaraState> {
     await _client!.deleteSensor(sensorId);
     final nextList = state.sensors.where((s) => s.id != sensorId).toList();
     state = state.copyWith(sensors: nextList);
+  }
+
+  Future<void> testSiren() async {
+    if (_client == null) {
+      throw StateError('Serveur OpenQiara non configuré.');
+    }
+    await _client!.testSiren();
+  }
+
+  Future<void> refreshUpdateConfig() async {
+    if (_client == null) return;
+    try {
+      final auto = await _client!.fetchAutoUpdate();
+      state = state.copyWith(autoUpdateEnabled: auto);
+    } on DioException catch (e) {
+      state = state.copyWith(lastMessage: OpenQiaraClient.formatDioError(e));
+    }
+  }
+
+  Future<void> setAutoUpdate(bool enabled) async {
+    if (_client == null) {
+      throw StateError('Serveur OpenQiara non configuré.');
+    }
+    final actual = await _client!.setAutoUpdate(enabled);
+    state = state.copyWith(autoUpdateEnabled: actual);
+  }
+
+  Future<void> changeAdminPassword(String newPassword) async {
+    if (_client == null) {
+      throw StateError('Serveur OpenQiara non configuré.');
+    }
+    await _client!.setAdminPassword(newPassword);
+    final current = ref.read(settingsProvider).valueOrNull;
+    if (current != null) {
+      await ref
+          .read(settingsProvider.notifier)
+          .updateSettings(current.copyWith(adminPassword: newPassword));
+    }
+  }
+
+  Future<void> rebootCamera() async {
+    if (_client == null) {
+      throw StateError('Serveur OpenQiara non configuré.');
+    }
+    await _client!.rebootCamera();
   }
 
   Future<void> sendAlarmCommand(AlarmCommand command) async {

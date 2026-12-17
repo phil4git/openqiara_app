@@ -32,6 +32,13 @@ class OpenQiaraClient {
     return {'Authorization': 'Basic $encoded'};
   }
 
+  /// GET /api/v1/alarm : lit l'état courant de l'alarme
+  Future<AlarmStatus?> fetchAlarm() async {
+    final res = await _dio.get('/api/v1/alarm');
+    if (res.data is! Map) return null;
+    return AlarmStatus.fromJson(Map<String, dynamic>.from(res.data as Map));
+  }
+
   Future<List<Sensor>> fetchSensors() async {
     final res = await _dio.get('/api/v1/sensors');
     if (res.data is! List) return [];
@@ -84,6 +91,11 @@ class OpenQiaraClient {
     return open;
   }
 
+  /// POST /api/v1/commands/siren/test : lance le son de test discret de la sirène (10 s)
+  Future<void> testSiren() async {
+    await _dio.post('/api/v1/commands/siren/test');
+  }
+
   /// GET /api/v1/config/alarm : lit la configuration alarme (dont shutter_follows)
   Future<Map<String, dynamic>> fetchAlarmConfig() async {
     final res = await _dio.get('/api/v1/config/alarm');
@@ -99,6 +111,40 @@ class OpenQiaraClient {
       '/api/v1/config/alarm',
       data: {'shutter_follows': mode},
     );
+  }
+
+  /// GET /api/v1/config/update : lit l'état des mises à jour automatiques
+  Future<bool> fetchAutoUpdate() async {
+    final res = await _dio.get('/api/v1/config/update');
+    if (res.data is Map) {
+      return (res.data as Map)['auto'] == true;
+    }
+    return false;
+  }
+
+  /// PUT /api/v1/config/update : active ou désactive les mises à jour automatiques
+  Future<bool> setAutoUpdate(bool auto) async {
+    final res = await _dio.put(
+      '/api/v1/config/update',
+      data: {'auto': auto},
+    );
+    if (res.data is Map && (res.data as Map)['auto'] is bool) {
+      return (res.data as Map)['auto'] as bool;
+    }
+    return auto;
+  }
+
+  /// PUT /api/v1/config/admin : modifie le mot de passe admin de la caméra (8 car. min.)
+  Future<void> setAdminPassword(String password) async {
+    await _dio.put(
+      '/api/v1/config/admin',
+      data: {'password': password},
+    );
+  }
+
+  /// POST /api/v1/commands/reboot : redémarre la caméra
+  Future<void> rebootCamera() async {
+    await _dio.post('/api/v1/commands/reboot');
   }
 
   /// GET /api/v1/kpd/codes[?sensor_id=N]

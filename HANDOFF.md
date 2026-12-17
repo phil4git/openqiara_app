@@ -7,7 +7,8 @@ Le squelette complet et modulaire de l'application a été rédigé et compile e
 *   `lib/main.dart` : Initialisation `MediaKit.ensureInitialized()`, `ProviderScope` et thème Material 3 adaptatif clair/sombre.
 *   `lib/models/app_settings.dart` : Gestion de `baseUrl`, `adminPassword`, `streamUrl` et fallback automatique vers `/stream/HLS_TEST.m3u8`.
 *   `lib/models/openqiara_models.dart` : Modèles typés `AlarmStateValue`, `AlarmCommand`, `ServerStatus`, `AlarmStatus`, `Sensor` (avec `mergeJson` pour patchs SSE), `KpdCode`, `KpdCodesResponse`.
-*   `lib/services/settings_storage.dart` : Persistance chiffrée via `flutter_secure_storage`.
+*   `lib/services/settings_storage.dart` : Persistance chiffrée via `flutter_secure_storage` (incluant `backgroundMonitoring`).
+*   `lib/services/notification_service.dart` : Notifications locales (`flutter_local_notifications` — canal urgent sur `triggered` avec résolution du capteur déclencheur, canal standard sur `disarmed` / `armed_night` / `armed_away`) + pilotage du Foreground Service Android natif (`OpenQiaraMonitorService.kt` via `MethodChannel`).
 *   `lib/services/openqiara_client.dart` :
     *   Authentification HTTP Basic (`admin`).
     *   `fetchSensors()`, `sendAlarmCommand()`, `startCameraStream()`, `setShutter()`.
@@ -56,7 +57,7 @@ Le squelette complet et modulaire de l'application a été rédigé et compile e
    *   Valider la connexion SSE (`/api/v1/events`) et la reconnexion après bascule Wi-Fi / arrière-plan.
    *   Valider l'armement/désarmement, l'ouverture/fermeture du cache objectif et la lecture RTSP/HLS + plein écran.
    *   Valider la lecture/écriture des codes clavier (`/api/v1/kpd/codes`).
-4. **Trancher et implémenter les notifications d'alarme** (`pending` / `triggered`) selon l'option choisie (`ntfy`, Foreground Service SSE ou évolution API `openqiarad`).
+4. ~~**Trancher et implémenter les notifications d'alarme**~~ — **Fait** (option retenue : notifications locales `flutter_local_notifications` + Foreground Service Android natif `OpenQiaraMonitorService.kt` maintenant le flux SSE actif en arrière-plan ; alerte urgente sur `triggered` avec nom du capteur, et notifications de changement de mode `disarmed` / `armed_night` / `armed_away`).
 5. **Fonctionnalités API restantes (si souhaitées) :** édition des capteurs (`PUT /api/v1/sensors/{id}` : `label`, `night_allowed`, `instant`) et écran d'appairage (`POST /api/v1/sensors/pair`).
 6. **Préparation distribution / Store :** remplacer `com.example`, passer `compileSdk` / `targetSdk` à `36`, générer `upload-keystore.jks` + `android/key.properties`, personnaliser l'icône et compiler le `.aab` (`flutter build appbundle --release`).
 
