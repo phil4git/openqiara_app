@@ -1,17 +1,12 @@
-# openqiara_app
+# OpenQiara mobile application
 
-A new Flutter project.
+Application mobile à utiliser avec le materiel d'alarme Qiara dont le firmware a été customisé avec openqiara : https://github.com/Caligone/openqiara
 
-## Getting Started
+# Objectif
 
-This project is a starting point for a Flutter application.
+Reconstruire un ecosysteme simple permettant au grand public de remettre en service son matériel Qiara avec l'installation :
 
-A few resources to get you started if this is your first Flutter project:
+- d'OpenQiara
+- et de l'application mobile OpenQiara APP
 
-- [Learn Flutter](https://docs.flutter.dev/get-started/learn-flutter)
-- [Write your first Flutter app](https://docs.flutter.dev/get-started/codelab)
-- [Flutter learning resources](https://docs.flutter.dev/reference/learning-resources)
-
-For help getting started with Flutter development, view the
-[online documentation](https://docs.flutter.dev/), which offers tutorials,
-samples, guidance on mobile development, and a full API reference.
+sans besoin supplémentaire de serveur HomeAssistant, broker MQTT, reverseproxy, ...
