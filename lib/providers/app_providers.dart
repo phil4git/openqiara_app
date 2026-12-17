@@ -1,0 +1,468 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:math';
+import 'package:dio/dio.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import '../models/app_settings.dart';
+import '../models/openqiara_models.dart';
+import '../services/openqiara_client.dart';
+import '../services/settings_storage.dart';
+
+final settingsStorageProvider = Provider<SettingsStorage>(
+  (ref) => SettingsStorage(),
+);
+
+/// Charge et persiste la configuration dans flutter_secure_storage
+class SettingsNotifier extends AsyncNotifier<AppSettings> {
+  @override
+  Future<AppSettings> build() async {
+    return ref.read(settingsStorageProvider).load();
+  }
+
+  Future<void> updateSettings(AppSettings next) async {
+    await ref.read(settingsStorageProvider).save(next);
+    state = AsyncData(next);
+  }
+}
+
+final settingsProvider =
+    AsyncNotifierProvider<SettingsNotifier, AppSettings>(SettingsNotifier.new);
+
+enum ConnectionStatus {
+  unconfigured,
+  connecting,
+  connected,
+  reconnecting,
+  paused,
+}
+
+class OpenQiaraState {
+  final ConnectionStatus connection;
+  final ServerStatus? status;
+  final AlarmStatus? alarm;
+  final List<Sensor> sensors;
+  final CameraSensorState camera;
+  final bool commandInProgress;
+  final String? lastMessage;
+
+  const OpenQiaraState({
+    this.connection = ConnectionStatus.unconfigured,
+    this.status,
+    this.alarm,
+    this.sensors = const [],
+    this.camera = const CameraSensorState(),
+    this.commandInProgress = false,
+    this.lastMessage,
+  });
+
+  OpenQiaraState copyWith({
+    ConnectionStatus? connection,
+    ServerStatus? status,
+    AlarmStatus? alarm,
+    List<Sensor>? sensors,
+    CameraSensorState? camera,
+    bool? commandInProgress,
+    String? lastMessage,
+  }) {
+    return OpenQiaraState(
+      connection: connection ?? this.connection,
+      status: status ?? this.status,
+      alarm: alarm ?? this.alarm,
+      sensors: sensors ?? this.sensors,
+      camera: camera ?? this.camera,
+      commandInProgress: commandInProgress ?? this.commandInProgress,
+      lastMessage: lastMessage ?? this.lastMessage,
+    );
+  }
+}
+
+/// Gère le cycle de vie SSE (reconnexion exponentielle 1s -> 30s) et les commandes
+class OpenQiaraNotifier extends Notifier<OpenQiaraState> {
+  OpenQiaraClient? _client;
+  CancelToken? _sseCancelToken;
+  StreamSubscription<SseMessage>? _sseSub;
+  Timer? _reconnectTimer;
+  int _retryAttempt = 0;
+  int _sessionGen = 0;
+  bool _isBackgrounded = false;
+
+  @override
+  OpenQiaraState build() {
+    ref.onDispose(_teardown);
+
+    final settingsAsync = ref.watch(settingsProvider);
+    final settings = settingsAsync.valueOrNull;
+
+    _teardown();
+
+    if (settings == null || !settings.isConfigured) {
+      return const OpenQiaraState(
+        connection: ConnectionStatus.unconfigured,
+        lastMessage: 'Configurez l\'URL OpenQiara dans les paramètres.',
+      );
+    }
+
+    _client = OpenQiaraClient(settings);
+    _isBackgrounded = false;
+    final gen = ++_sessionGen;
+
+    Future.microtask(() => _startSession(gen));
+
+    return const OpenQiaraState(
+      connection: ConnectionStatus.connecting,
+      lastMessage: 'Connexion au serveur OpenQiara...',
+    );
+  }
+
+  Future<void> _startSession(int gen) async {
+    await Future.wait([
+      refreshSensors(),
+      refreshAlarmConfig(),
+    ]);
+    if (gen != _sessionGen) return;
+    await _connectSse(gen);
+  }
+
+  Future<void> _connectSse(int gen) async {
+    if (gen != _sessionGen || _client == null || _isBackgrounded) return;
+
+    _sseCancelToken?.cancel();
+    _sseCancelToken = CancelToken();
+
+    try {
+      final stream = await _client!.openEventsStream(_sseCancelToken!);
+      if (gen != _sessionGen || _isBackgrounded) return;
+
+      _retryAttempt = 0;
+      state = state.copyWith(
+        connection: ConnectionStatus.connected,
+        lastMessage: 'Flux SSE actif (/api/v1/events).',
+      );
+
+      _sseSub = stream.listen(
+        (msg) => _onSseMessage(gen, msg),
+        onError: (err) => _scheduleReconnect(gen, 'Erreur SSE : $err'),
+        onDone: () => _scheduleReconnect(gen, 'Connexion SSE fermée.'),
+        cancelOnError: true,
+      );
+    } on DioException catch (e) {
+      if (e.type == DioExceptionType.cancel || gen != _sessionGen) return;
+      _scheduleReconnect(gen, OpenQiaraClient.formatDioError(e));
+    } catch (e) {
+      if (gen != _sessionGen) return;
+      _scheduleReconnect(gen, e.toString());
+    }
+  }
+
+  void _onSseMessage(int gen, SseMessage msg) {
+    if (gen != _sessionGen) return;
+    try {
+      final decoded = jsonDecode(msg.data);
+      switch (msg.event) {
+        case 'status':
+          if (decoded is Map<String, dynamic>) {
+            state = state.copyWith(
+              status: ServerStatus.fromJson(decoded),
+              camera: _mergeCameraJson(state.camera, decoded),
+            );
+          }
+          break;
+        case 'camera':
+        case 'shutter':
+          if (decoded is Map<String, dynamic>) {
+            state = state.copyWith(
+              camera: _mergeCameraJson(state.camera, decoded),
+            );
+          }
+          break;
+        case 'alarm':
+          if (decoded is Map<String, dynamic>) {
+            state = state.copyWith(alarm: AlarmStatus.fromJson(decoded));
+          }
+          break;
+        case 'sensor':
+          if (decoded is Map<String, dynamic>) {
+            _upsertSensor(decoded);
+          }
+          break;
+        case 'sensors':
+          refreshSensors();
+          break;
+      }
+    } catch (_) {
+      // Ignore les messages malformés
+    }
+  }
+
+  void _upsertSensor(Map<String, dynamic> patch) {
+    final id = patch['id'];
+    final nextList = [...state.sensors];
+    final idx = nextList.indexWhere((s) => s.id == id);
+    if (idx >= 0) {
+      nextList[idx] = nextList[idx].mergeJson(patch);
+    } else {
+      nextList.add(Sensor.fromJson(patch));
+    }
+    state = state.copyWith(sensors: nextList);
+  }
+
+  void _scheduleReconnect(int gen, String reason) {
+    if (gen != _sessionGen || _isBackgrounded) return;
+    _sseSub?.cancel();
+    _sseSub = null;
+
+    // Backoff exponentiel : 1s, 2s, 4s, 8s, 16s, plafonné à 30s
+    final seconds = min(30, pow(2, _retryAttempt).toInt());
+    _retryAttempt++;
+
+    state = state.copyWith(
+      connection: ConnectionStatus.reconnecting,
+      lastMessage: '$reason — Nouvelle tentative dans ${seconds}s...',
+    );
+
+    _reconnectTimer?.cancel();
+    _reconnectTimer = Timer(Duration(seconds: seconds), () {
+      _connectSse(gen);
+    });
+  }
+
+  /// Appelé lorsque l'application passe en arrière-plan
+  void pauseForBackground() {
+    if (_client == null || _isBackgrounded) return;
+    _isBackgrounded = true;
+    _reconnectTimer?.cancel();
+    _reconnectTimer = null;
+    _sseSub?.cancel();
+    _sseSub = null;
+    _sseCancelToken?.cancel('Mise en arrière-plan');
+    _sseCancelToken = null;
+
+    state = state.copyWith(
+      connection: ConnectionStatus.paused,
+      lastMessage: 'Connexion en pause (arrière-plan).',
+    );
+  }
+
+  /// Appelé au retour au premier plan : resynchronise les capteurs et rouvre le SSE
+  void resumeFromBackground() {
+    if (_client == null || !_isBackgrounded) return;
+    _isBackgrounded = false;
+    _retryAttempt = 0;
+    _reconnectTimer?.cancel();
+
+    state = state.copyWith(
+      connection: ConnectionStatus.connecting,
+      lastMessage: 'Reconnexion au retour au premier plan...',
+    );
+
+    final gen = ++_sessionGen;
+    _startSession(gen);
+  }
+
+  void forceReconnect() {
+    if (_client == null) return;
+    _isBackgrounded = false;
+    _retryAttempt = 0;
+    _reconnectTimer?.cancel();
+    final gen = ++_sessionGen;
+    _startSession(gen);
+  }
+
+  Future<void> refreshSensors() async {
+    if (_client == null) return;
+    try {
+      final list = await _client!.fetchSensors();
+      state = state.copyWith(sensors: list);
+    } on DioException catch (e) {
+      state = state.copyWith(lastMessage: OpenQiaraClient.formatDioError(e));
+    }
+  }
+
+  Future<void> updateSensor(
+    dynamic sensorId, {
+    String? label,
+    bool? nightAllowed,
+    bool? instant,
+  }) async {
+    if (_client == null) {
+      throw StateError('Serveur OpenQiara non configuré.');
+    }
+    await _client!.updateSensor(
+      sensorId,
+      label: label,
+      nightAllowed: nightAllowed,
+      instant: instant,
+    );
+    final patch = <String, dynamic>{
+      if (label != null) 'label': label,
+      if (nightAllowed != null) 'night_allowed': nightAllowed,
+      if (instant != null) 'instant': instant,
+    };
+    if (patch.isNotEmpty) {
+      final nextList = state.sensors
+          .map((s) => s.id == sensorId ? s.mergeJson(patch) : s)
+          .toList();
+      state = state.copyWith(sensors: nextList);
+    }
+  }
+
+  Future<void> deleteSensor(dynamic sensorId) async {
+    if (_client == null) {
+      throw StateError('Serveur OpenQiara non configuré.');
+    }
+    await _client!.deleteSensor(sensorId);
+    final nextList = state.sensors.where((s) => s.id != sensorId).toList();
+    state = state.copyWith(sensors: nextList);
+  }
+
+  Future<void> sendAlarmCommand(AlarmCommand command) async {
+    if (_client == null || state.commandInProgress) return;
+    state = state.copyWith(
+      commandInProgress: true,
+      lastMessage: 'Envoi de "${command.apiValue}"...',
+    );
+    try {
+      await _client!.sendAlarmCommand(command);
+      state = state.copyWith(
+        commandInProgress: false,
+        lastMessage: 'Commande acceptée — en attente de confirmation SSE.',
+      );
+    } on DioException catch (e) {
+      state = state.copyWith(
+        commandInProgress: false,
+        lastMessage: OpenQiaraClient.formatDioError(e),
+      );
+    }
+  }
+
+  CameraSensorState _mergeCameraJson(
+    CameraSensorState current,
+    Map<String, dynamic> data,
+  ) {
+    bool? motion = current.motion;
+    if (data['camera_motion'] is bool) {
+      motion = data['camera_motion'] as bool;
+    } else if (data['motion'] is bool) {
+      motion = data['motion'] as bool;
+    } else if (data['person'] is bool) {
+      motion = data['person'] as bool;
+    }
+
+    bool? shutterOpen = current.shutterOpen;
+    if (data['shutter_open'] is bool) {
+      shutterOpen = data['shutter_open'] as bool;
+    } else if (data['shutter_closed'] is bool) {
+      shutterOpen = !(data['shutter_closed'] as bool);
+    } else if (data['open'] is bool) {
+      shutterOpen = data['open'] as bool;
+    }
+
+    final shutterFollows = data['shutter_follows'] is String
+        ? data['shutter_follows'] as String
+        : current.shutterFollows;
+
+    return CameraSensorState(
+      motion: motion,
+      shutterOpen: shutterOpen,
+      shutterFollows: shutterFollows,
+    );
+  }
+
+  Future<void> refreshAlarmConfig() async {
+    if (_client == null) return;
+    try {
+      final cfg = await _client!.fetchAlarmConfig();
+      state = state.copyWith(camera: _mergeCameraJson(state.camera, cfg));
+    } on DioException catch (e) {
+      state = state.copyWith(lastMessage: OpenQiaraClient.formatDioError(e));
+    }
+  }
+
+  Future<void> setCameraNightAllowed(bool allowed) async {
+    if (_client == null) {
+      throw StateError('Serveur OpenQiara non configuré.');
+    }
+    final mode = allowed ? 'away' : 'all';
+    await _client!.setShutterFollows(mode);
+    state = state.copyWith(
+      camera: state.camera.copyWith(shutterFollows: mode),
+    );
+  }
+
+  Future<bool> startCameraStream() async {
+    if (_client == null) return false;
+    try {
+      await _client!.startCameraStream();
+      state = state.copyWith(
+        camera: state.camera.copyWith(shutterOpen: true),
+      );
+      return true;
+    } on DioException catch (e) {
+      state = state.copyWith(lastMessage: OpenQiaraClient.formatDioError(e));
+      return false;
+    }
+  }
+
+  Future<bool> setShutter({required bool open}) async {
+    if (_client == null) return false;
+    try {
+      final actualOpen = await _client!.setShutter(open: open);
+      state = state.copyWith(
+        camera: state.camera.copyWith(shutterOpen: actualOpen),
+        lastMessage: actualOpen
+            ? 'Commande d\'ouverture du cache objectif envoyée.'
+            : 'Commande de fermeture du cache objectif envoyée.',
+      );
+      return true;
+    } on DioException catch (e) {
+      state = state.copyWith(lastMessage: OpenQiaraClient.formatDioError(e));
+      return false;
+    }
+  }
+
+  Future<KpdCodesResponse> fetchKpdCodes({int? sensorId}) async {
+    if (_client == null) {
+      throw StateError('Serveur OpenQiara non configuré.');
+    }
+    return _client!.fetchKpdCodes(sensorId: sensorId);
+  }
+
+  Future<void> saveKpdCodes(List<KpdCode> codes, {int? sensorId}) async {
+    if (_client == null) {
+      throw StateError('Serveur OpenQiara non configuré.');
+    }
+    await _client!.saveKpdCodes(codes, sensorId: sensorId);
+  }
+
+  Future<String> startSensorPairing(String type) async {
+    if (_client == null) {
+      throw StateError('Serveur OpenQiara non configuré.');
+    }
+    return _client!.startSensorPairing(type);
+  }
+
+  Future<Map<String, dynamic>> pollSensorPairing(String session) async {
+    if (_client == null) {
+      throw StateError('Serveur OpenQiara non configuré.');
+    }
+    return _client!.pollSensorPairing(session);
+  }
+
+  Future<void> cancelSensorPairing(String session) async {
+    if (_client == null) return;
+    await _client!.cancelSensorPairing(session);
+  }
+
+  void _teardown() {
+    _sessionGen++;
+    _reconnectTimer?.cancel();
+    _reconnectTimer = null;
+    _sseSub?.cancel();
+    _sseSub = null;
+    _sseCancelToken?.cancel('Arrêt session');
+    _sseCancelToken = null;
+  }
+}
+
+final openQiaraProvider =
+    NotifierProvider<OpenQiaraNotifier, OpenQiaraState>(OpenQiaraNotifier.new);
