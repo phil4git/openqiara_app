@@ -26,6 +26,7 @@ L'application est en phase de développement. Il reste des fonctions importantes
 - sécurité : cf ci dessous
 - systeme de notifications : implémentation basique dans cette 1ere version
 - simplification du paramétrage du réseau
+- Portage sur IOS
 
 ⚠️ **Important** : l'utilisation de l'application mobile depuis Internet, c'est à dire depuis l'extérieur du réseau local (LAN), en connexion 4G/5G sur le téléphone par exemple, implique d'exposer sur Internet les interfaces de la caméra openqiara (API, HLS, portail web). A date, l'interface est en HTTP, le flux HLS est non protégé par une procédure d'authentification : ceci représente un **risque de sécurité important**, que vous choississez d'appliquer sur votre systeme Qiara en utilisant la présente application. Consulter : https://github.com/Caligone/openqiara/blob/master/SECURITY.md
 
