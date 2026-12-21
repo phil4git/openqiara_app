@@ -97,7 +97,7 @@ class OpenQiaraMonitorService : Service() {
         return builder
             .setContentTitle(title)
             .setContentText(text)
-            .setSmallIcon(R.mipmap.ic_launcher)
+            .setSmallIcon(R.drawable.ic_stat_openqiara)
             .setOngoing(true)
             .setContentIntent(pendingIntent)
             .build()
