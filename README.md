@@ -36,6 +36,10 @@ L'application est en phase de développement. Il reste des fonctions importantes
 <img width="270" height="585" alt="Screenshot_20261221_120032" src="https://github.com/user-attachments/assets/276d3248-8e61-46c5-9032-88fabb2c39df" />
 <img width="270" height="585" alt="Screenshot_20261221_120043" src="https://github.com/user-attachments/assets/7f2d46c9-27e4-48db-bb6e-6f694b072b07" />
 <img width="270" height="585" alt="Screenshot_20261221_120054" src="https://github.com/user-attachments/assets/9698f4ce-1c14-401a-9eff-92fd81257280" />
+<img width="270" height="585" alt="Screenshot_20261221_123855" src="https://github.com/user-attachments/assets/2950649a-21ad-405c-a2e3-db2b8cec7dbc" />
+<img width="270" height="585" alt="Screenshot_20261221_123924" src="https://github.com/user-attachments/assets/2d913e87-2171-477d-a055-f29307659ddd" />
+
+
 
 
 
