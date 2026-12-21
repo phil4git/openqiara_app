@@ -1163,6 +1163,47 @@ void main() {
     expect(sirenTested, isTrue);
   });
 
+  testWidgets('SensorCard pour un Clavier masque le statut et les 2 options, garde la batterie, Renommer et Supprimer', (
+    WidgetTester tester,
+  ) async {
+    final keypad = Sensor.fromJson({
+      'id': 5,
+      'type': 'KPD',
+      'label': 'Clavier entrée',
+      'battery': 90,
+      'kpd_state': 'disarmed',
+      'reachable': true,
+    });
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: SensorCard(
+            sensor: keypad,
+            onToggleNightAllowed: (_) async {},
+            onToggleInstant: (_) async {},
+            onRename: (_) async {},
+            onDelete: () async {},
+          ),
+        ),
+      ),
+    );
+
+    // Pas de statut affiché, uniquement la batterie
+    expect(find.text('Désarmée'), findsNothing);
+    expect(find.text('Batterie · 90%'), findsOneWidget);
+
+    // Déplié : pas d'options nuit/instantané, uniquement Renommer et Supprimer
+    await tester.tap(find.text('Clavier entrée'));
+    await tester.pumpAndSettle();
+
+    expect(find.text('Autoriser en mode nuit'), findsNothing);
+    expect(find.text('Déclenchement instantané'), findsNothing);
+    expect(find.text('Tester la sirène'), findsNothing);
+    expect(find.text('Renommer'), findsOneWidget);
+    expect(find.text('Supprimer'), findsOneWidget);
+  });
+
   test('CameraSensorState mappe shutter_follows vers nightAllowed', () {
     expect(const CameraSensorState(shutterFollows: 'away').nightAllowed, isTrue);
     expect(const CameraSensorState(shutterFollows: 'away').isManualShutter, isFalse);

@@ -165,6 +165,7 @@ class _SensorCardState extends State<SensorCard> {
         ? 'Pile faible · ${s.batteryLabel}'
         : 'Batterie · ${s.batteryLabel}';
     final isSiren = s.type.toUpperCase() == 'SRN';
+    final isKeypad = s.type.toUpperCase() == 'KPD';
 
     return Card(
       margin: EdgeInsets.zero,
@@ -219,35 +220,37 @@ class _SensorCardState extends State<SensorCard> {
                   Column(
                     crossAxisAlignment: CrossAxisAlignment.end,
                     children: [
-                      Container(
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 10,
-                          vertical: 4,
-                        ),
-                        decoration: BoxDecoration(
-                          color: pillBg,
-                          borderRadius: BorderRadius.circular(8),
-                        ),
-                        child: Text(
-                          statePillText,
-                          style: theme.textTheme.labelSmall?.copyWith(
-                            fontWeight: FontWeight.w700,
-                            color: s.isAlertState
-                                ? Colors.orangeAccent
-                                : scheme.onSurface,
+                      if (!isKeypad) ...[
+                        Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 10,
+                            vertical: 4,
+                          ),
+                          decoration: BoxDecoration(
+                            color: pillBg,
+                            borderRadius: BorderRadius.circular(8),
+                          ),
+                          child: Text(
+                            statePillText,
+                            style: theme.textTheme.labelSmall?.copyWith(
+                              fontWeight: FontWeight.w700,
+                              color: s.isAlertState
+                                  ? Colors.orangeAccent
+                                  : scheme.onSurface,
+                            ),
                           ),
                         ),
-                      ),
-                      const SizedBox(height: 4),
-                      if (isUnreachable)
-                        const Text(
-                          'Injoignable',
-                          style: TextStyle(
-                            fontSize: 12,
-                            fontWeight: FontWeight.w700,
-                            color: Color(0xFFF27474),
+                        const SizedBox(height: 4),
+                        if (isUnreachable)
+                          const Text(
+                            'Injoignable',
+                            style: TextStyle(
+                              fontSize: 12,
+                              fontWeight: FontWeight.w700,
+                              color: Color(0xFFF27474),
+                            ),
                           ),
-                        ),
+                      ],
                       Row(
                         mainAxisSize: MainAxisSize.min,
                         children: [
@@ -291,7 +294,7 @@ class _SensorCardState extends State<SensorCard> {
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
                   Divider(height: 1, color: dividerColor),
-                  if (!isSiren) ...[
+                  if (!isSiren && !isKeypad) ...[
                     const SizedBox(height: 8),
                     _SensorOptionCheckbox(
                       value: s.nightAllowed,
