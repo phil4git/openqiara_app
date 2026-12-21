@@ -1,6 +1,6 @@
 # OpenQiara App
 
-Application mobile dédiée au pilotage du matériel d'alarme Qiara équipé du firmware personnalisé [OpenQiara](https://github.com/Caligone/openqiara).
+Application mobile Android dédiée au pilotage du matériel d'alarme Qiara équipé du firmware personnalisé [OpenQiara](https://github.com/Caligone/openqiara).
 
 ## Objectif
 
