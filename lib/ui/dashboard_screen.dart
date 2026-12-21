@@ -1,8 +1,9 @@
 import 'dart:io';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:media_kit/media_kit.dart';
 import 'package:media_kit_video/media_kit_video.dart';
+import '../models/app_settings.dart';
 import '../providers/app_providers.dart';
 import '../services/openqiara_client.dart';
 import 'fullscreen_camera_screen.dart';
@@ -28,6 +29,7 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen>
   String _videoStatus = 'Arrêté';
   bool _wasPlayingBeforeBackground = false;
   bool _cameraActionInProgress = false;
+  bool _startupAssociationChecked = false;
 
   @override
   void initState() {
@@ -37,6 +39,45 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen>
     _videoController = VideoController(_player);
     _player.stream.error.listen((err) {
       if (mounted) setState(() => _videoStatus = 'Erreur flux : $err');
+    });
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      final loaded = ref.read(settingsProvider).valueOrNull;
+      if (loaded != null) {
+        _maybeLaunchAssociationOnStartup(loaded);
+      }
+    });
+  }
+
+  void _maybeLaunchAssociationOnStartup(AppSettings settings) {
+    if (_startupAssociationChecked) return;
+    _startupAssociationChecked = true;
+    if (!shouldLaunchAssociationOnStartup(settings)) return;
+
+    WidgetsBinding.instance.addPostFrameCallback((_) async {
+      if (!mounted) return;
+      final result = await showCameraAssociationDialog(
+        context,
+        adminPassword: settings.adminPassword,
+        initialLocalIp: settings.knownLocalCameraIp,
+      );
+      if (result == null || !mounted) return;
+      final current = ref.read(settingsProvider).valueOrNull ?? settings;
+      await ref.read(settingsProvider.notifier).updateSettings(
+            current.copyWith(
+              serverId: result.serverId,
+              adminPassword: result.adminPassword,
+              connectionMode: result.connectionMode,
+              directBaseUrl: result.directBaseUrl,
+              localCameraIp: result.localCameraIp,
+            ),
+          );
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('Association à la caméra OpenQiara terminée.'),
+        ),
+      );
     });
   }
 
@@ -92,43 +133,39 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen>
     }
   }
 
-  /// Action Lire : ouvre d'abord le cache objectif puis démarre le flux RTSP/HLS.
+  /// Action Lire : ouvre d'abord le cache objectif et relance HLS, puis démarre le flux.
   Future<void> _playCamera() async {
     if (_cameraActionInProgress) return;
     final settings = ref.read(settingsProvider).valueOrNull;
+    final url = ref.read(openQiaraProvider).effectiveStreamUrl;
     if (settings == null || !settings.isConfigured) {
       if (mounted) {
-        setState(() => _videoStatus = 'Configurez le serveur dans Réglages.');
+        setState(() => _videoStatus = 'Configurez l\'ID serveur dans Réglages.');
+      }
+      return;
+    }
+    if (url == null) {
+      if (mounted) {
+        setState(() => _videoStatus = 'Adresse du serveur non encore résolue.');
       }
       return;
     }
 
     setState(() {
       _cameraActionInProgress = true;
-      _videoStatus = 'Ouverture du cache objectif...';
+      _videoStatus = 'Ouverture du cache et démarrage HLS...';
     });
 
     try {
-      final url = settings.effectiveStreamUrl;
-      final notifier = ref.read(openQiaraProvider.notifier);
-
-      if (url.startsWith('rtsp://')) {
-        await notifier.setShutter(open: true);
-      } else {
-        await notifier.startCameraStream();
-      }
+      await ref.read(openQiaraProvider.notifier).startCameraStream();
 
       if (!mounted) return;
-      setState(() => _videoStatus = 'Connexion au flux...');
+      setState(() => _videoStatus = 'Connexion au flux HLS...');
 
-      if (url.startsWith('rtsp://') && _player.platform is NativePlayer) {
-        await (_player.platform as NativePlayer)
-            .setProperty('rtsp-transport', 'tcp');
-      }
-      final headers = url.startsWith('http')
-          ? OpenQiaraClient.buildAuthHeaders(settings.adminPassword)
-          : null;
-      await _player.open(Media(url, httpHeaders: headers));
+      final headers = OpenQiaraClient.buildAuthHeaders(settings.adminPassword);
+      await _player.open(
+        Media(url, httpHeaders: headers.isEmpty ? null : headers),
+      );
       if (mounted) setState(() => _videoStatus = 'Lecture en cours');
     } catch (e) {
       if (mounted) setState(() => _videoStatus = 'Échec lecteur : $e');
@@ -137,7 +174,7 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen>
     }
   }
 
-  /// Action Stop : arrête le flux RTSP/HLS et ferme le cache objectif
+  /// Action Stop : arrête le flux HLS et ferme le cache objectif
   /// si l'alarme est désarmée, ou armée nuit avec shutter_follows == "away".
   Future<void> _stopCamera() async {
     if (_cameraActionInProgress) return;
@@ -467,6 +504,13 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen>
 
   @override
   Widget build(BuildContext context) {
+    ref.listen<AsyncValue<AppSettings>>(settingsProvider, (_, next) {
+      final loaded = next.valueOrNull;
+      if (loaded != null) {
+        _maybeLaunchAssociationOnStartup(loaded);
+      }
+    });
+
     final appState = ref.watch(openQiaraProvider);
     final notifier = ref.read(openQiaraProvider.notifier);
     final theme = Theme.of(context);

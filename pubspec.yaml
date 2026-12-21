@@ -16,6 +16,8 @@ dependencies:
   media_kit_video: ^1.2.5
   media_kit_libs_video: ^1.0.5
   flutter_local_notifications: ^23.2.0
+  material_ui: ^1.14.0
+  mobile_scanner: ^7.5.1
 
 dev_dependencies:
   flutter_test:
@@ -24,3 +26,5 @@ dev_dependencies:
 
 flutter:
   uses-material-design: true
+  assets:
+    - assets/certs/root.crt

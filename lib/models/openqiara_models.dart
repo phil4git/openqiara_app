@@ -302,6 +302,53 @@ class CameraSensorState {
   }
 }
 
+class SirenConfigState {
+  final int? armingDelaySeconds;
+  final int? pendingDelaySeconds;
+  final int? wailDurationSeconds;
+  final String? sirenSounds;
+  final bool? rememberedDelayBeeps;
+
+  const SirenConfigState({
+    this.armingDelaySeconds,
+    this.pendingDelaySeconds,
+    this.wailDurationSeconds,
+    this.sirenSounds,
+    this.rememberedDelayBeeps,
+  });
+
+  bool get sirenDisabled => sirenSounds == 'none';
+
+  bool get delayBeeps {
+    if (sirenSounds == 'all') return true;
+    if (sirenSounds == 'alarm_only') return false;
+    if (sirenSounds == 'none') return rememberedDelayBeeps ?? true;
+    return true;
+  }
+
+  /// Les cases "Bip délais", "Désactiver la sirène" et le bouton "Tester la sirène"
+  /// sont grisés lorsque l'alarme est armée (total) ou armée nuit.
+  static bool isLockedForAlarmState(AlarmStateValue? state) =>
+      state == AlarmStateValue.armedAway ||
+      state == AlarmStateValue.armedNight;
+
+  SirenConfigState copyWith({
+    int? armingDelaySeconds,
+    int? pendingDelaySeconds,
+    int? wailDurationSeconds,
+    String? sirenSounds,
+    bool? rememberedDelayBeeps,
+  }) {
+    return SirenConfigState(
+      armingDelaySeconds: armingDelaySeconds ?? this.armingDelaySeconds,
+      pendingDelaySeconds: pendingDelaySeconds ?? this.pendingDelaySeconds,
+      wailDurationSeconds: wailDurationSeconds ?? this.wailDurationSeconds,
+      sirenSounds: sirenSounds ?? this.sirenSounds,
+      rememberedDelayBeeps: rememberedDelayBeeps ?? this.rememberedDelayBeeps,
+    );
+  }
+}
+
 class KpdCode {
   final String password;
   final String? label;

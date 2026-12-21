@@ -1,10 +1,16 @@
-import 'package:flutter/material.dart';
+import 'dart:async';
+import 'dart:io';
+import 'dart:typed_data';
+import 'package:dio/dio.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:openqiara_app/models/app_settings.dart';
 import 'package:openqiara_app/models/openqiara_models.dart';
 import 'package:openqiara_app/providers/app_providers.dart';
+import 'package:openqiara_app/services/ip_resolver_client.dart';
 import 'package:openqiara_app/services/notification_service.dart';
+import 'package:openqiara_app/services/openqiara_client.dart';
 import 'package:openqiara_app/services/settings_storage.dart';
 import 'package:openqiara_app/ui/settings_screen.dart';
 import 'package:openqiara_app/ui/widgets/alarm_card.dart';
@@ -29,15 +35,53 @@ class _FakeSettingsStorage extends SettingsStorage {
 }
 
 class _FakeOpenQiaraNotifier extends OpenQiaraNotifier {
+  final AlarmStatus? initialAlarm;
+  final SirenConfigState initialSirenConfig;
+  final ServerStatus? initialStatus;
+  final bool initialWebUiEnabled;
+  final bool initialHomeKitEnabled;
+  final bool initialCameraUpsideDown;
   bool? lastAutoUpdate;
+  bool? lastWebUiEnabled;
+  bool? lastHomeKitEnabled;
+  bool? lastCameraUpsideDown;
   String? lastNewPassword;
   bool rebooted = false;
+  ({int arming, int pending, int wail})? lastSirenTimings;
+  bool? lastDelayBeeps;
+  bool? lastSirenDisabled;
+  bool sirenTested = false;
+
+  _FakeOpenQiaraNotifier({
+    this.initialAlarm = const AlarmStatus(state: AlarmStateValue.disarmed),
+    this.initialSirenConfig = const SirenConfigState(
+      armingDelaySeconds: 30,
+      pendingDelaySeconds: 20,
+      wailDurationSeconds: 180,
+      sirenSounds: 'all',
+    ),
+    this.initialStatus = const ServerStatus(
+      uptime: 3600,
+      mqttConnected: true,
+      sensorCount: 2,
+      version: 'v1.4.2',
+    ),
+    this.initialWebUiEnabled = true,
+    this.initialHomeKitEnabled = false,
+    this.initialCameraUpsideDown = false,
+  });
 
   @override
   OpenQiaraState build() {
-    return const OpenQiaraState(
+    return OpenQiaraState(
       connection: ConnectionStatus.connected,
+      status: initialStatus,
+      alarm: initialAlarm,
+      sirenConfig: initialSirenConfig,
       autoUpdateEnabled: false,
+      webUiEnabled: initialWebUiEnabled,
+      homeKitEnabled: initialHomeKitEnabled,
+      cameraUpsideDown: initialCameraUpsideDown,
     );
   }
 
@@ -45,6 +89,25 @@ class _FakeOpenQiaraNotifier extends OpenQiaraNotifier {
   Future<void> setAutoUpdate(bool enabled) async {
     lastAutoUpdate = enabled;
     state = state.copyWith(autoUpdateEnabled: enabled);
+  }
+
+  @override
+  Future<bool> setWebUiEnabled(bool enabled) async {
+    lastWebUiEnabled = enabled;
+    state = state.copyWith(webUiEnabled: enabled);
+    return true;
+  }
+
+  @override
+  Future<void> setHomeKitEnabled(bool enabled) async {
+    lastHomeKitEnabled = enabled;
+    state = state.copyWith(homeKitEnabled: enabled);
+  }
+
+  @override
+  Future<void> setCameraUpsideDown(bool upsideDown) async {
+    lastCameraUpsideDown = upsideDown;
+    state = state.copyWith(cameraUpsideDown: upsideDown);
   }
 
   @override
@@ -56,33 +119,164 @@ class _FakeOpenQiaraNotifier extends OpenQiaraNotifier {
   Future<void> rebootCamera() async {
     rebooted = true;
   }
+
+  @override
+  Future<void> updateSirenTimings({
+    required int armingDelaySeconds,
+    required int pendingDelaySeconds,
+    required int wailDurationSeconds,
+  }) async {
+    lastSirenTimings = (
+      arming: armingDelaySeconds,
+      pending: pendingDelaySeconds,
+      wail: wailDurationSeconds,
+    );
+    state = state.copyWith(
+      sirenConfig: state.sirenConfig.copyWith(
+        armingDelaySeconds: armingDelaySeconds,
+        pendingDelaySeconds: pendingDelaySeconds,
+        wailDurationSeconds: wailDurationSeconds,
+      ),
+    );
+  }
+
+  @override
+  Future<void> setSirenDelayBeeps(bool enabled) async {
+    lastDelayBeeps = enabled;
+    state = state.copyWith(
+      sirenConfig: state.sirenConfig.copyWith(
+        sirenSounds: enabled ? 'all' : 'alarm_only',
+        rememberedDelayBeeps: enabled,
+      ),
+    );
+  }
+
+  @override
+  Future<void> setSirenDisabled(bool disabled) async {
+    lastSirenDisabled = disabled;
+    state = state.copyWith(
+      sirenConfig: state.sirenConfig.copyWith(
+        sirenSounds: disabled
+            ? 'none'
+            : (state.sirenConfig.delayBeeps ? 'all' : 'alarm_only'),
+      ),
+    );
+  }
+
+  @override
+  Future<void> testSiren() async {
+    sirenTested = true;
+  }
+}
+
+class _FakeIpResolverClient extends IpResolverClient {
+  final List<String> associatedIds = [];
+  Object? associateError;
+
+  @override
+  Future<String> associateServerId(String serverId) async {
+    final normalized = IpResolverClient.normalizeServerId(serverId);
+    associatedIds.add(normalized);
+    if (associateError != null) {
+      throw associateError!;
+    }
+    return '203.0.113.42';
+  }
 }
 
 void main() {
-  group('AppSettings', () {
-    test('normalise baseUrl et applique le fallback HLS natif', () {
+  group('AppSettings et IpResolverClient', () {
+    test('valide et normalise l\'ID serveur 32 hex (8x4) et construit l\'URL HTTP:8353 + HLS 720p', () {
+      const lowerId = '0123-4567-89ab-cdef-0123-4567-89ab-cdef';
+      const upperId = '0123-4567-89AB-CDEF-0123-4567-89AB-CDEF';
+      const compactId = '0123456789abcdef0123456789abcdef';
+
+      expect(IpResolverClient.isValidServerId(lowerId), isTrue);
+      expect(IpResolverClient.isValidServerId(upperId), isTrue);
+      expect(IpResolverClient.isValidServerId(compactId), isTrue);
+      expect(IpResolverClient.isValidServerId('A1B2-C3D4-E5F6'), isFalse);
+      expect(IpResolverClient.isValidServerId('invalid'), isFalse);
+
       const settings = AppSettings(
-        baseUrl: 'http://192.168.1.50///',
+        serverId: upperId,
         adminPassword: '',
-        streamUrl: '',
+      );
+      expect(settings.isConfigured, isTrue);
+      expect(settings.normalizedServerId, lowerId);
+      expect(IpResolverClient.normalizeServerId(compactId), lowerId);
+
+      expect(IpResolverClient.directoryBaseUrl, 'https://15.236.93.108:6328');
+      expect(IpResolverClient.rootCertAssetPath, 'assets/certs/root.crt');
+
+      final ipv4Base = IpResolverClient.buildOpenQiaraBaseUrl('198.51.100.25');
+      expect(ipv4Base, 'http://198.51.100.25:8353');
+      expect(
+        IpResolverClient.buildOpenQiaraBaseUrl('2001:db8::1'),
+        'http://[2001:db8::1]:8353',
       );
 
-      expect(settings.isConfigured, isTrue);
-      expect(settings.normalizedBaseUrl, 'http://192.168.1.50');
+      final appState = OpenQiaraState(resolvedBaseUrl: ipv4Base);
       expect(
-        settings.effectiveStreamUrl,
-        'http://192.168.1.50/stream/HLS_TEST.m3u8',
+        appState.effectiveStreamUrl,
+        'http://198.51.100.25:8353/stream/720p/HLS_TEST.m3u8',
       );
     });
 
-    test('conserve streamUrl explicite lorsqu\'elle est renseignée', () {
-      const settings = AppSettings(
-        baseUrl: 'http://192.168.1.50',
-        adminPassword: 'secret',
-        streamUrl: 'rtsp://192.168.1.50:554/stream',
+    test('décode chaque caractère/octet du QR code en hexadécimal (ex. \\ÿ -> 5cff)', () {
+      expect(IpResolverClient.encodeCharsToHex(r'\ÿ'), '5cff');
+
+      // 16 octets binaires bruts (prioritaire sur rawValue potentiellement altéré en UTF-8)
+      final rawBytes = Uint8List.fromList([
+        0x5C, 0xFF, 0x01, 0x23,
+        0x45, 0x67, 0x89, 0xAB,
+        0xCD, 0xEF, 0x00, 0x11,
+        0x22, 0x33, 0x44, 0x55,
+      ]);
+      expect(
+        IpResolverClient.decodeServerIdFromQr(
+          rawBytes: rawBytes,
+          rawValue: 'corrupted\uFFFDvalue',
+        ),
+        '5cff-0123-4567-89ab-cdef-0011-2233-4455',
       );
 
-      expect(settings.effectiveStreamUrl, 'rtsp://192.168.1.50:554/stream');
+      // 16 caractères ISO-8859-1 dans rawValue (ex. encodage texte UTF-8 d'une chaîne Latin-1)
+      final latin1Sixteen = String.fromCharCodes(rawBytes);
+      expect(latin1Sixteen.startsWith(r'\ÿ'), isTrue);
+      expect(
+        IpResolverClient.decodeServerIdFromQr(rawValue: latin1Sixteen),
+        '5cff-0123-4567-89ab-cdef-0011-2233-4455',
+      );
+
+      // QR code contenant déjà l'identifiant hexadécimal
+      expect(
+        IpResolverClient.decodeServerIdFromQr(
+          rawValue: '0123-4567-89AB-CDEF-0123-4567-89AB-CDEF',
+        ),
+        '0123-4567-89ab-cdef-0123-4567-89ab-cdef',
+      );
+
+      // Exemple réel caméra Qiara (32 octets : 16 octets d'ID + 16 octets complémentaires)
+      const cameraEscapedQr =
+          r'<U+98><U+9F>üa<BS>2å<ENQ><U+82>Cí<FS>Y\Ñ<U+8C><LF>YXä´¦|<EOT>t<U+85><U+97><U+80>Ã©<U+81>6';
+      final cameraRawBytes = Uint8List.fromList(
+        IpResolverClient.decodeTextToBytes(cameraEscapedQr)!,
+      );
+      expect(cameraRawBytes.length, 32);
+      expect(
+        IpResolverClient.decodeServerIdFromQr(rawBytes: cameraRawBytes),
+        '989f-fc61-0832-e505-8243-ed1c-595c-d18c',
+      );
+      expect(
+        IpResolverClient.decodeServerIdFromQr(rawValue: cameraEscapedQr),
+        '989f-fc61-0832-e505-8243-ed1c-595c-d18c',
+      );
+
+      // Longueur invalide
+      expect(
+        IpResolverClient.decodeServerIdFromQr(rawValue: 'trop-court'),
+        isNull,
+      );
     });
   });
 
@@ -172,26 +366,633 @@ void main() {
     });
   });
 
-  testWidgets('SettingsScreen affiche les champs et valide l\'URL requise', (
+  test('IpResolverClient valide IP/domaine et construit les URLs locale (80) et extérieure (8353)', () {
+    expect(IpResolverClient.isValidIpAddress('203.0.113.42'), isTrue);
+    expect(IpResolverClient.isValidIpAddress('2001:db8::1'), isTrue);
+    expect(IpResolverClient.isValidIpAddress('maison.exemple.fr'), isFalse);
+
+    expect(IpResolverClient.isValidDomainName('maison.exemple.fr'), isTrue);
+    expect(IpResolverClient.isValidDomainName('203.0.113.42'), isFalse);
+    expect(IpResolverClient.isValidDomainName('invalide'), isFalse);
+
+    expect(
+      IpResolverClient.buildLocalCameraBaseUrl('192.168.1.62'),
+      'http://192.168.1.62',
+    );
+    expect(
+      IpResolverClient.buildExternalCameraBaseUrl('203.0.113.42'),
+      'http://203.0.113.42:8353',
+    );
+    expect(
+      IpResolverClient.buildExternalCameraBaseUrl('maison.exemple.fr'),
+      'http://maison.exemple.fr:8353',
+    );
+    expect(
+      IpResolverClient.buildExternalCameraBaseUrl('http://maison.exemple.fr/'),
+      'http://maison.exemple.fr:8353',
+    );
+
+    // Déclenchement automatique du parcours au démarrage si l'URL est vide / non configurée
+    expect(shouldLaunchAssociationOnStartup(const AppSettings.empty()), isTrue);
+    expect(
+      shouldLaunchAssociationOnStartup(
+        const AppSettings(
+          serverId: '0123-4567-89ab-cdef-0123-4567-89ab-cdef',
+          adminPassword: '',
+          connectionMode: CameraConnectionMode.localOnly,
+          directBaseUrl: '',
+        ),
+      ),
+      isTrue,
+    );
+    expect(
+      shouldLaunchAssociationOnStartup(
+        const AppSettings(
+          serverId: '0123-4567-89ab-cdef-0123-4567-89ab-cdef',
+          adminPassword: '',
+          connectionMode: CameraConnectionMode.localOnly,
+          directBaseUrl: 'http://192.168.1.62',
+        ),
+      ),
+      isFalse,
+    );
+    expect(
+      shouldLaunchAssociationOnStartup(
+        const AppSettings(
+          serverId: '0123-4567-89ab-cdef-0123-4567-89ab-cdef',
+          adminPassword: '',
+          connectionMode: CameraConnectionMode.dynamicIdIpOq,
+        ),
+      ),
+      isFalse,
+    );
+  });
+
+  testWidgets('Parcours d\'association : OUI + Option 3 (IP dynamique ID-IP-OQ) en 4 étapes', (
     WidgetTester tester,
   ) async {
+    final storage = _FakeSettingsStorage();
+    final fakeResolver = _FakeIpResolverClient();
+    final probedUrls = <String>[];
+
     await tester.pumpWidget(
       ProviderScope(
         overrides: [
-          settingsStorageProvider.overrideWithValue(_FakeSettingsStorage()),
+          settingsStorageProvider.overrideWithValue(storage),
+          openQiaraProvider.overrideWith(_FakeOpenQiaraNotifier.new),
+          ipResolverProvider.overrideWithValue(fakeResolver),
+          localCameraProbeProvider.overrideWithValue((
+            String baseUrl, {
+            String adminPassword = '',
+          }) async {
+            probedUrls.add(baseUrl);
+            if (baseUrl == 'http://openqiara.local') {
+              throw Exception('mDNS indisponible');
+            }
+            if (baseUrl == 'http://192.168.1.50') {
+              return const LocalCameraProbeResult(
+                status: ServerStatus(
+                  uptime: 120,
+                  mqttConnected: true,
+                  sensorCount: 3,
+                  version: '1.0.0',
+                ),
+                cameraIp: '192.168.1.50',
+              );
+            }
+            throw Exception('Hôte inattendu: $baseUrl');
+          }),
         ],
-        child: const MaterialApp(home: SettingsScreen()),
+        child: const MaterialApp(home: Scaffold(body: SettingsForm())),
       ),
     );
     await tester.pumpAndSettle();
 
-    expect(find.text('Paramètres OpenQiara'), findsOneWidget);
-    expect(find.text('Enregistrer et reconnecter'), findsOneWidget);
+    final idLabel = find.text('ID de la caméra OpenQiara');
+    final associateBtn = find.text('Associer la caméra OpenQiara');
+    expect(idLabel, findsOneWidget);
+    expect(associateBtn, findsOneWidget);
+    expect(
+      tester.getCenter(idLabel).dy,
+      lessThan(tester.getCenter(associateBtn).dy),
+    );
 
-    await tester.tap(find.text('Enregistrer et reconnecter'));
+    // Ouvre le parcours d'association (Étape 1/5 : Identifiant de la caméra)
+    await tester.tap(associateBtn);
+    await tester.pumpAndSettle();
+    expect(find.text('Étape 1/5 — Identifiant de la caméra'), findsOneWidget);
+
+    FilledButton validerButton() => tester.widget<FilledButton>(
+          find.widgetWithText(FilledButton, 'Valider'),
+        );
+    final idHintFinder = find.text(
+      'Entrez l\'identifiant indiqué sous le pied de la caméra.',
+    );
+    final scanQrFinder = find.text('Scanner le QR code');
+    expect(idHintFinder, findsOneWidget);
+    expect(scanQrFinder, findsOneWidget);
+    expect(
+      tester.getCenter(idHintFinder).dy,
+      lessThan(tester.getCenter(scanQrFinder).dy),
+    );
+    expect(validerButton().onPressed, isNull);
+
+    final dialogField = find.descendant(
+      of: find.byType(AlertDialog),
+      matching: find.byType(TextFormField),
+    );
+    await tester.enterText(dialogField, 'abcd');
+    await tester.pump();
+    expect(validerButton().onPressed, isNull);
+
+    await tester.enterText(
+      dialogField,
+      '0123456789ABCDEF0123456789ABCDEF',
+    );
+    await tester.pump();
+    expect(validerButton().onPressed, isNotNull);
+
+    // Étape 2/5 : Connexion à la caméra
+    await tester.tap(find.text('Valider'));
+    await tester.pumpAndSettle();
+    expect(find.text('Étape 2/5 — Connexion à la caméra'), findsOneWidget);
+    expect(find.textContaining('même réseau Wi-Fi'), findsOneWidget);
+    expect(
+      find.textContaining(
+        'Si l\'adresse IP locale de la caméra (192.xxx.xxx.xxx) n\'est pas renseignée',
+      ),
+      findsOneWidget,
+    );
+
+    final passFieldStep2 = find.widgetWithText(
+      TextFormField,
+      'Mot de passe admin (optionnel)',
+    );
+    final ipField = find.widgetWithText(
+      TextFormField,
+      'IP locale de la caméra (optionnel)',
+    );
+    expect(passFieldStep2, findsOneWidget);
+    expect(ipField, findsOneWidget);
+    expect(
+      tester.getCenter(passFieldStep2).dy,
+      lessThan(tester.getCenter(ipField).dy),
+    );
+
+    // IP vide -> essaie http://openqiara.local
+    await tester.tap(find.text('Connexion Caméra'));
+    await tester.pumpAndSettle();
+    expect(probedUrls, ['http://openqiara.local']);
+    expect(
+      find.text(
+        'L\'application n\'a pas pu trouver la caméra sur le réseau. Saisir l\'IP locale de la caméra',
+      ),
+      findsOneWidget,
+    );
+
+    // IP saisie -> essaie http://192.168.1.50
+    await tester.enterText(ipField, '192.168.1.50');
+    await tester.ensureVisible(find.text('Connexion Caméra'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Connexion Caméra'));
+    await tester.pumpAndSettle();
+
+    // Étape 3/5 : Mode de connexion à 4 options
+    expect(probedUrls, ['http://openqiara.local', 'http://192.168.1.50']);
+    expect(find.text('Étape 3/5 — Mode de connexion'), findsOneWidget);
+    expect(
+      find.text('Réseau local uniquement (sans accès depuis Internet)'),
+      findsOneWidget,
+    );
+    expect(validerButton().onPressed, isNull);
+
+    final option3Finder = find.textContaining(
+      'Expérimental : Je souhaite qu\'openqiara enregistre automatiquement mon IP publique',
+    );
+    await tester.ensureVisible(option3Finder);
+    await tester.tap(option3Finder);
+    await tester.pumpAndSettle();
+    expect(
+      find.textContaining('Une règle de type NAT est crée dans la box internet'),
+      findsOneWidget,
+    );
+    expect(validerButton().onPressed, isNotNull);
+
+    // Étape 4/5 : Redirection de port (NAT) avec l'IP locale validée
+    await tester.tap(find.text('Valider'));
+    await tester.pumpAndSettle();
+    expect(
+      find.text('Étape 4/5 — Redirection de port (NAT)'),
+      findsOneWidget,
+    );
+    expect(find.textContaining('- Nom : openqiara'), findsOneWidget);
+    expect(find.textContaining('- Port externe : 8353'), findsOneWidget);
+    expect(find.textContaining('- Port interne : 80'), findsOneWidget);
+    expect(find.textContaining('- Équipement : 192.168.1.50'), findsOneWidget);
+    expect(find.textContaining('- Protocole : TCP'), findsOneWidget);
+    expect(find.text('Annuler'), findsOneWidget);
+    expect(find.text('Valider'), findsOneWidget);
+
+    // Étape 5/5 : Déclaration ID-IP-OQ réussie
+    await tester.tap(find.text('Valider'));
+    await tester.pumpAndSettle();
+    expect(
+      fakeResolver.associatedIds,
+      ['0123-4567-89ab-cdef-0123-4567-89ab-cdef'],
+    );
+    expect(
+      find.text('Association à la caméra OpenQiara terminée'),
+      findsOneWidget,
+    );
+
+    await tester.tap(find.text('Terminer'));
+    await tester.pumpAndSettle();
+
+    final saved = await storage.load();
+    expect(saved.serverId, '0123-4567-89ab-cdef-0123-4567-89ab-cdef');
+    expect(saved.connectionMode, CameraConnectionMode.dynamicIdIpOq);
+    expect(saved.directBaseUrl, isEmpty);
+    expect(saved.localCameraIp, '192.168.1.50');
+    final displayedIdFinder =
+        find.text('0123-4567-89ab-cdef-0123-4567-89ab-cdef');
+    expect(displayedIdFinder, findsOneWidget);
+    final displayedText = tester.widget<Text>(displayedIdFinder);
+    expect(displayedText.maxLines, 1);
+    expect(displayedText.style?.fontSize, 16);
+    expect(displayedText.textAlign, TextAlign.center);
+  });
+
+  testWidgets('Parcours d\'association : NON (réseau local) avec saisie optionnelle du mot de passe admin utilise http://<IP LOCALE> port 80', (
+    WidgetTester tester,
+  ) async {
+    final storage = _FakeSettingsStorage();
+    final fakeResolver = _FakeIpResolverClient();
+    String? probedAdminPassword;
+
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [
+          settingsStorageProvider.overrideWithValue(storage),
+          openQiaraProvider.overrideWith(_FakeOpenQiaraNotifier.new),
+          ipResolverProvider.overrideWithValue(fakeResolver),
+          localCameraProbeProvider.overrideWithValue((
+            String baseUrl, {
+            String adminPassword = '',
+          }) async {
+            probedAdminPassword = adminPassword;
+            return const LocalCameraProbeResult(
+              status: ServerStatus(
+                uptime: 42,
+                mqttConnected: false,
+                sensorCount: 1,
+                version: '1.0.0',
+              ),
+              cameraIp: '192.168.1.62',
+            );
+          }),
+        ],
+        child: const MaterialApp(home: Scaffold(body: SettingsForm())),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.text('Associer la caméra OpenQiara'));
+    await tester.pumpAndSettle();
+
+    // Étape 1/4 : ID caméra
+    final idField = find.descendant(
+      of: find.byType(AlertDialog),
+      matching: find.byType(TextFormField),
+    );
+    await tester.enterText(idField, '0123456789abcdef0123456789abcdef');
+    await tester.pump();
+    await tester.tap(find.text('Valider'));
+    await tester.pumpAndSettle();
+
+    // Étape 2/4 : Connexion Caméra + saisie directe du mot de passe admin dans la popup
+    expect(find.text('Saisie du mot de passe admin'), findsNothing);
+    final passField = find.widgetWithText(
+      TextFormField,
+      'Mot de passe admin (optionnel)',
+    );
+    final connectBtn = find.text('Connexion Caméra');
+    expect(passField, findsOneWidget);
+    expect(connectBtn, findsOneWidget);
+    expect(
+      tester.getCenter(passField).dy,
+      lessThan(tester.getCenter(connectBtn).dy),
+    );
+
+    await tester.enterText(passField, 'AdminPass2026');
     await tester.pump();
 
-    expect(find.text('URL requise'), findsOneWidget);
+    await tester.tap(connectBtn);
+    await tester.pumpAndSettle();
+
+    // Étape 3/4 : Mode de connexion -> Réseau local uniquement
+    await tester.tap(
+      find.text('Réseau local uniquement (sans accès depuis Internet)'),
+    );
+    await tester.pumpAndSettle();
+    expect(
+      find.textContaining('Aucun accès depuis Internet n\'est ouvert'),
+      findsOneWidget,
+    );
+    await tester.tap(find.text('Valider'));
+    await tester.pumpAndSettle();
+
+    expect(probedAdminPassword, 'AdminPass2026');
+    expect(fakeResolver.associatedIds, isEmpty);
+    expect(
+      find.text('Association à la caméra OpenQiara terminée'),
+      findsOneWidget,
+    );
+    expect(find.text('URL configurée : http://192.168.1.62'), findsOneWidget);
+
+    await tester.tap(find.text('Terminer'));
+    await tester.pumpAndSettle();
+
+    final saved = await storage.load();
+    expect(saved.connectionMode, CameraConnectionMode.localOnly);
+    expect(saved.directBaseUrl, 'http://192.168.1.62');
+    expect(saved.serverId, '0123-4567-89ab-cdef-0123-4567-89ab-cdef');
+    expect(saved.adminPassword, 'AdminPass2026');
+    expect(find.text('URL de la caméra OpenQiara'), findsOneWidget);
+    expect(find.text('http://192.168.1.62'), findsOneWidget);
+  });
+
+  testWidgets('Parcours d\'association : OUI + Option 1 (IP fixe) et Option 2 (domaine) configurent le port 8353', (
+    WidgetTester tester,
+  ) async {
+    final storage = _FakeSettingsStorage();
+    final fakeResolver = _FakeIpResolverClient();
+
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [
+          settingsStorageProvider.overrideWithValue(storage),
+          openQiaraProvider.overrideWith(_FakeOpenQiaraNotifier.new),
+          ipResolverProvider.overrideWithValue(fakeResolver),
+          localCameraProbeProvider.overrideWithValue((
+            String baseUrl, {
+            String adminPassword = '',
+          }) async {
+            return const LocalCameraProbeResult(
+              status: ServerStatus(
+                uptime: 42,
+                mqttConnected: false,
+                sensorCount: 1,
+                version: '1.0.0',
+              ),
+              cameraIp: '192.168.1.62',
+            );
+          }),
+        ],
+        child: const MaterialApp(home: Scaffold(body: SettingsForm())),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    // Option IP publique fixe
+    await tester.tap(find.text('Associer la caméra OpenQiara'));
+    await tester.pumpAndSettle();
+    await tester.enterText(
+      find.descendant(
+        of: find.byType(AlertDialog),
+        matching: find.byType(TextFormField),
+      ),
+      '0123456789abcdef0123456789abcdef',
+    );
+    await tester.pump();
+    await tester.tap(find.text('Valider'));
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.text('Connexion Caméra'));
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.text('Je possède une IP publique fixe'));
+    await tester.pumpAndSettle();
+    await tester.enterText(
+      find.widgetWithText(TextFormField, 'IP publique fixe'),
+      '203.0.113.42',
+    );
+    await tester.pump();
+    await tester.tap(find.text('Valider'));
+    await tester.pumpAndSettle();
+
+    // Étape 4/5 : Redirection de port (NAT)
+    expect(
+      find.text('Étape 4/5 — Redirection de port (NAT)'),
+      findsOneWidget,
+    );
+    expect(find.textContaining('- Équipement : 192.168.1.62'), findsOneWidget);
+    await tester.tap(find.text('Valider'));
+    await tester.pumpAndSettle();
+
+    expect(
+      find.text('URL configurée : http://203.0.113.42:8353'),
+      findsOneWidget,
+    );
+    await tester.tap(find.text('Terminer'));
+    await tester.pumpAndSettle();
+
+    var saved = await storage.load();
+    expect(saved.connectionMode, CameraConnectionMode.fixedPublicIp);
+    expect(saved.directBaseUrl, 'http://203.0.113.42:8353');
+    expect(saved.localCameraIp, '192.168.1.62');
+    expect(fakeResolver.associatedIds, isEmpty);
+
+    // Option Nom de domaine : vérifie que l'IP locale connue est pré-renseignée à l'étape 2
+    await tester.tap(find.text('Associer la caméra OpenQiara'));
+    await tester.pumpAndSettle();
+    await tester.enterText(
+      find.descendant(
+        of: find.byType(AlertDialog),
+        matching: find.byType(TextFormField),
+      ),
+      '0123456789abcdef0123456789abcdef',
+    );
+    await tester.pump();
+    await tester.tap(find.text('Valider'));
+    await tester.pumpAndSettle();
+
+    final prefilledIpField = tester.widget<TextFormField>(
+      find.widgetWithText(TextFormField, 'IP locale de la caméra (optionnel)'),
+    );
+    expect(prefilledIpField.controller?.text, '192.168.1.62');
+
+    await tester.tap(find.text('Connexion Caméra'));
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.text('Je possède un nom de domaine'));
+    await tester.pumpAndSettle();
+    await tester.enterText(
+      find.widgetWithText(TextFormField, 'Nom de domaine'),
+      'maison.exemple.fr',
+    );
+    await tester.pump();
+    await tester.tap(find.text('Valider'));
+    await tester.pumpAndSettle();
+
+    // Étape 4/5 : Redirection de port (NAT)
+    expect(
+      find.text('Étape 4/5 — Redirection de port (NAT)'),
+      findsOneWidget,
+    );
+    await tester.tap(find.text('Valider'));
+    await tester.pumpAndSettle();
+
+    expect(
+      find.text('URL configurée : http://maison.exemple.fr:8353'),
+      findsOneWidget,
+    );
+    await tester.tap(find.text('Terminer'));
+    await tester.pumpAndSettle();
+
+    saved = await storage.load();
+    expect(saved.connectionMode, CameraConnectionMode.domainName);
+    expect(saved.directBaseUrl, 'http://maison.exemple.fr:8353');
+    expect(fakeResolver.associatedIds, isEmpty);
+  });
+
+  testWidgets('Parcours d\'association (Option 3) annule sans enregistrer si l\'étape 4 échoue', (
+    WidgetTester tester,
+  ) async {
+    final storage = _FakeSettingsStorage();
+    final fakeResolver = _FakeIpResolverClient()
+      ..associateError = Exception('Serveur annuaire injoignable');
+
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [
+          settingsStorageProvider.overrideWithValue(storage),
+          openQiaraProvider.overrideWith(_FakeOpenQiaraNotifier.new),
+          ipResolverProvider.overrideWithValue(fakeResolver),
+          localCameraProbeProvider.overrideWithValue((
+            String baseUrl, {
+            String adminPassword = '',
+          }) async {
+            return const LocalCameraProbeResult(
+              status: ServerStatus(
+                uptime: 10,
+                mqttConnected: false,
+                sensorCount: 0,
+                version: '1.0.0',
+              ),
+              cameraIp: '192.168.1.62',
+            );
+          }),
+        ],
+        child: const MaterialApp(home: Scaffold(body: SettingsForm())),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.text('Associer la caméra OpenQiara'));
+    await tester.pumpAndSettle();
+
+    final idField = find.descendant(
+      of: find.byType(AlertDialog),
+      matching: find.byType(TextFormField),
+    );
+    await tester.enterText(idField, '0123456789abcdef0123456789abcdef');
+    await tester.pump();
+    await tester.tap(find.text('Valider'));
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.text('Connexion Caméra'));
+    await tester.pumpAndSettle();
+
+    final option3Finder = find.textContaining(
+      'Expérimental : Je souhaite qu\'openqiara enregistre automatiquement mon IP publique',
+    );
+    await tester.ensureVisible(option3Finder);
+    await tester.tap(option3Finder);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Valider'));
+    await tester.pumpAndSettle();
+
+    // Étape 4/5 : Redirection de port (NAT) -> Valider vers étape 5/5
+    expect(
+      find.text('Étape 4/5 — Redirection de port (NAT)'),
+      findsOneWidget,
+    );
+    await tester.tap(find.text('Valider'));
+    await tester.pumpAndSettle();
+
+    expect(find.textContaining('Serveur annuaire injoignable'), findsOneWidget);
+    expect(
+      find.text('Le parcours d\'association a été annulé.'),
+      findsOneWidget,
+    );
+
+    await tester.tap(find.text('Fermer'));
+    await tester.pumpAndSettle();
+
+    // Aucun ID n'a été enregistré, mais l'IP locale validée à l'étape 2 est bien persistée
+    final savedAfterCancel = await storage.load();
+    expect(savedAfterCancel.serverId, isEmpty);
+    expect(savedAfterCancel.localCameraIp, '192.168.1.62');
+  });
+
+  test('ServerIdTextInputFormatter insère et efface automatiquement les tirets', () {
+    final formatter = ServerIdTextInputFormatter();
+
+    // Insertion automatique du '-' au 5e caractère
+    final typed = formatter.formatEditUpdate(
+      const TextEditingValue(
+        text: '0123',
+        selection: TextSelection.collapsed(offset: 4),
+      ),
+      const TextEditingValue(
+        text: '01234',
+        selection: TextSelection.collapsed(offset: 5),
+      ),
+    );
+    expect(typed.text, '0123-4');
+    expect(typed.selection.baseOffset, 6);
+
+    // Effacement du 5e caractère -> retire automatiquement le '-'
+    final backspaced = formatter.formatEditUpdate(
+      const TextEditingValue(
+        text: '0123-4',
+        selection: TextSelection.collapsed(offset: 6),
+      ),
+      const TextEditingValue(
+        text: '0123-',
+        selection: TextSelection.collapsed(offset: 5),
+      ),
+    );
+    expect(backspaced.text, '0123');
+    expect(backspaced.selection.baseOffset, 4);
+
+    // Backspace directement sur un '-' -> supprime le caractère hex juste avant
+    final backspaceOnDash = formatter.formatEditUpdate(
+      const TextEditingValue(
+        text: '0123-4567',
+        selection: TextSelection.collapsed(offset: 5),
+      ),
+      const TextEditingValue(
+        text: '01234567',
+        selection: TextSelection.collapsed(offset: 4),
+      ),
+    );
+    expect(backspaceOnDash.text, '0124-567');
+    expect(backspaceOnDash.selection.baseOffset, 3);
+
+    // Delete (Suppr) devant un '-' -> supprime le caractère hex juste après
+    final deleteBeforeDash = formatter.formatEditUpdate(
+      const TextEditingValue(
+        text: '0123-4567',
+        selection: TextSelection.collapsed(offset: 4),
+      ),
+      const TextEditingValue(
+        text: '01234567',
+        selection: TextSelection.collapsed(offset: 4),
+      ),
+    );
+    expect(deleteBeforeDash.text, '0123-567');
+    expect(deleteBeforeDash.selection.baseOffset, 4);
   });
 
   testWidgets('AlarmCard aligne les 3 boutons sur la même ligne et déclenche les commandes', (
@@ -458,12 +1259,13 @@ void main() {
     await tester.tap(find.text('Caméra'));
     await tester.pumpAndSettle();
 
-    final checkboxesAuto = tester.widgetList<Checkbox>(find.byType(Checkbox)).toList();
-    expect(checkboxesAuto.length, 2);
-    expect(checkboxesAuto[0].value, isTrue);
-    expect(checkboxesAuto[0].onChanged, isNotNull);
-    expect(checkboxesAuto[1].value, isFalse);
-    expect(checkboxesAuto[1].onChanged, isNotNull);
+    final switchesAuto =
+        tester.widgetList<SwitchListTile>(find.byType(SwitchListTile)).toList();
+    expect(switchesAuto.length, 2);
+    expect(switchesAuto[0].value, isTrue);
+    expect(switchesAuto[0].onChanged, isNotNull);
+    expect(switchesAuto[1].value, isFalse);
+    expect(switchesAuto[1].onChanged, isNotNull);
 
     // En mode auto, Ouvrir et Fermer sont grisés (désactivés)
     final openBtnAuto = tester.widget<OutlinedButton>(
@@ -504,13 +1306,13 @@ void main() {
     );
     await tester.pumpAndSettle();
 
-    final checkboxesManual =
-        tester.widgetList<Checkbox>(find.byType(Checkbox)).toList();
+    final switchesManual =
+        tester.widgetList<SwitchListTile>(find.byType(SwitchListTile)).toList();
     // Autoriser en mode nuit est grisé, Mode manuel est coché
-    expect(checkboxesManual[0].value, isFalse);
-    expect(checkboxesManual[0].onChanged, isNull);
-    expect(checkboxesManual[1].value, isTrue);
-    expect(checkboxesManual[1].onChanged, isNotNull);
+    expect(switchesManual[0].value, isFalse);
+    expect(switchesManual[0].onChanged, isNull);
+    expect(switchesManual[1].value, isTrue);
+    expect(switchesManual[1].onChanged, isNotNull);
 
     // Ouvrir et Fermer sont actifs
     await tester.tap(find.widgetWithText(OutlinedButton, 'Ouvrir'));
@@ -655,7 +1457,7 @@ void main() {
     );
   });
 
-  testWidgets('SettingsForm gère auto-update, changement mot de passe admin et redémarrage', (
+  testWidgets('SettingsForm gère carte Caméra et carte Système (version, mises à jour, interface web, HomeKit, mot de passe, redémarrage)', (
     WidgetTester tester,
   ) async {
     late _FakeOpenQiaraNotifier fakeNotifier;
@@ -673,17 +1475,77 @@ void main() {
     );
     await tester.pumpAndSettle();
 
-    // Défile jusqu'à la carte Caméra & système
-    await tester.drag(find.byType(ListView), const Offset(0, -400));
+    // 0. Carte Caméra : switch Caméra montée à l'envers
+    await tester.scrollUntilVisible(
+      find.text('Caméra montée à l\'envers'),
+      200,
+      scrollable: find.byType(Scrollable).first,
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('Caméra'), findsOneWidget);
+    expect(find.text('Caméra montée à l\'envers'), findsOneWidget);
+    await tester.tap(find.text('Caméra montée à l\'envers'));
+    await tester.pumpAndSettle();
+    expect(fakeNotifier.lastCameraUpsideDown, isTrue);
+
+    // Défile jusqu'à la carte Système
+    await tester.scrollUntilVisible(
+      find.text('Redémarrer la caméra'),
+      300,
+      scrollable: find.byType(Scrollable).first,
+    );
     await tester.pumpAndSettle();
 
-    // 1. Checkbox mises à jour automatiques
-    expect(find.text('Activer les mises à jour automatiques'), findsOneWidget);
-    await tester.tap(find.text('Activer les mises à jour automatiques'));
+    expect(find.text('Système'), findsOneWidget);
+    expect(find.text('Version d\'openqiarad'), findsOneWidget);
+    expect(find.text('v1.4.2'), findsOneWidget);
+    expect(find.text('Exécution en arrière-plan (Android)'), findsOneWidget);
+    expect(
+      find.text('Réception des alarmes même écran verrouillé'),
+      findsOneWidget,
+    );
+
+    // 1. Switch mises à jour de la caméra (nouveau libellé)
+    expect(find.text('Activer les mises à jour de la caméra'), findsOneWidget);
+    expect(find.text('Activer les mises à jour automatiques'), findsNothing);
+    await tester.ensureVisible(
+      find.text('Activer les mises à jour de la caméra'),
+    );
+    await tester.tap(find.text('Activer les mises à jour de la caméra'));
     await tester.pumpAndSettle();
     expect(fakeNotifier.lastAutoUpdate, isTrue);
 
-    // 2. Dialogue changer le mot de passe admin
+    // 2. Bouton HomeKit (libellé dynamique + texte rouge) et absence du bouton interface web
+    const dangerRed = Color(0xFFE53935);
+    await tester.scrollUntilVisible(
+      find.text('Redémarrer la caméra'),
+      200,
+      scrollable: find.byType(Scrollable).first,
+    );
+    await tester.pumpAndSettle();
+
+    expect(find.text('Désactiver l\'interface web'), findsNothing);
+    expect(find.text('Activer l\'interface web'), findsNothing);
+
+    final hkBtnFinder = find.ancestor(
+      of: find.text('Activer HomeKit'),
+      matching: find.byType(OutlinedButton),
+    );
+    expect(hkBtnFinder, findsOneWidget);
+    expect(
+      tester
+          .widget<OutlinedButton>(hkBtnFinder)
+          .style
+          ?.foregroundColor
+          ?.resolve({}),
+      dangerRed,
+    );
+    await tester.tap(find.text('Activer HomeKit'));
+    await tester.pumpAndSettle();
+    expect(fakeNotifier.lastHomeKitEnabled, isTrue);
+    expect(find.text('Désactiver HomeKit'), findsOneWidget);
+
+    // 3. Dialogue changer le mot de passe admin
     await tester.tap(find.text('Changer le mot de passe admin'));
     await tester.pumpAndSettle();
     expect(find.text('Nouveau mot de passe admin'), findsOneWidget);
@@ -710,7 +1572,7 @@ void main() {
     await tester.pumpAndSettle();
     expect(fakeNotifier.lastNewPassword, 'MonSuperMdp2026');
 
-    // 3. Redémarrer la caméra avec confirmation
+    // 4. Redémarrer la caméra avec confirmation
     await tester.tap(find.text('Redémarrer la caméra'));
     await tester.pumpAndSettle();
     expect(find.text('Redémarrer la caméra ?'), findsOneWidget);
@@ -718,4 +1580,205 @@ void main() {
     await tester.pumpAndSettle();
     expect(fakeNotifier.rebooted, isTrue);
   });
+
+  testWidgets('SettingsForm gère les paramètres Sirène et grise les contrôles si alarme armée/nuit', (
+    WidgetTester tester,
+  ) async {
+    late _FakeOpenQiaraNotifier fakeNotifier;
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [
+          settingsStorageProvider.overrideWithValue(_FakeSettingsStorage()),
+          openQiaraProvider.overrideWith(() {
+            fakeNotifier = _FakeOpenQiaraNotifier(
+              initialAlarm: const AlarmStatus(state: AlarmStateValue.disarmed),
+            );
+            return fakeNotifier;
+          }),
+        ],
+        child: const MaterialApp(home: Scaffold(body: SettingsForm())),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    await tester.scrollUntilVisible(
+      find.text('Enregistrer les délais'),
+      200,
+      scrollable: find.byType(Scrollable).first,
+    );
+    await tester.pumpAndSettle();
+
+    // Validation des bornes (255 s max / 510 s max)
+    final exitField = find.widgetWithText(TextFormField, '30');
+    final entryField = find.widgetWithText(TextFormField, '20');
+    final wailField = find.widgetWithText(TextFormField, '180');
+    await tester.ensureVisible(exitField);
+    await tester.enterText(exitField, '300');
+    await tester.enterText(entryField, '15');
+    await tester.enterText(wailField, '600');
+    await tester.ensureVisible(find.text('Enregistrer les délais'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Enregistrer les délais'));
+    await tester.pump();
+    expect(find.text('0 à 255 s'), findsWidgets);
+    expect(find.text('1 à 510 s'), findsOneWidget);
+
+    // Enregistrement valide
+    await tester.enterText(find.widgetWithText(TextFormField, '300'), '45');
+    await tester.enterText(find.widgetWithText(TextFormField, '600'), '240');
+    await tester.ensureVisible(find.text('Enregistrer les délais'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Enregistrer les délais'));
+    await tester.pumpAndSettle();
+    expect(fakeNotifier.lastSirenTimings, (arming: 45, pending: 15, wail: 240));
+
+    // Défile jusqu'aux switches & bouton Tester la sirène
+    await tester.ensureVisible(find.text('Bip délais'));
+    await tester.pumpAndSettle();
+
+    // Switches & Tester la sirène actifs quand désarmée
+    await tester.tap(find.text('Bip délais'));
+    await tester.pumpAndSettle();
+    expect(fakeNotifier.lastDelayBeeps, isFalse);
+
+    await tester.ensureVisible(find.text('Tester la sirène'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Tester la sirène'));
+    await tester.pumpAndSettle();
+    expect(fakeNotifier.sirenTested, isTrue);
+
+    await tester.ensureVisible(find.text('Désactiver la sirène'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Désactiver la sirène'));
+    await tester.pumpAndSettle();
+    expect(fakeNotifier.lastSirenDisabled, isTrue);
+
+    // Vérifie le verrouillage quand l'alarme est armée nuit
+    await tester.pumpWidget(
+      ProviderScope(
+        key: const ValueKey('armed_night_scope'),
+        overrides: [
+          settingsStorageProvider.overrideWithValue(_FakeSettingsStorage()),
+          openQiaraProvider.overrideWith(
+            () => _FakeOpenQiaraNotifier(
+              initialAlarm:
+                  const AlarmStatus(state: AlarmStateValue.armedNight),
+            ),
+          ),
+        ],
+        child: const MaterialApp(home: Scaffold(body: SettingsForm())),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    await tester.scrollUntilVisible(
+      find.text('Tester la sirène'),
+      250,
+      scrollable: find.byType(Scrollable).first,
+    );
+    await tester.pumpAndSettle();
+
+    final beepsTile = tester.widget<SwitchListTile>(
+      find.widgetWithText(SwitchListTile, 'Bip délais'),
+    );
+    final disableTile = tester.widget<SwitchListTile>(
+      find.widgetWithText(SwitchListTile, 'Désactiver la sirène'),
+    );
+    final testBtn = tester.widget<OutlinedButton>(
+      find.ancestor(
+        of: find.text('Tester la sirène'),
+        matching: find.byType(OutlinedButton),
+      ),
+    );
+    expect(beepsTile.onChanged, isNull);
+    expect(disableTile.onChanged, isNull);
+    expect(testBtn.onPressed, isNull);
+
+    expect(
+      SirenConfigState.isLockedForAlarmState(AlarmStateValue.armedAway),
+      isTrue,
+    );
+    expect(
+      SirenConfigState.isLockedForAlarmState(AlarmStateValue.armedNight),
+      isTrue,
+    );
+    expect(
+      SirenConfigState.isLockedForAlarmState(AlarmStateValue.disarmed),
+      isFalse,
+    );
+  });
+
+  test('openEventsStream ne produit aucune DioException non gérée lors de l\'annulation de session', () async {
+    await HttpOverrides.runWithHttpOverrides(() async {
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(() => server.close(force: true));
+
+      server.listen((req) {
+        req.response.bufferOutput = false;
+        req.response.statusCode = 200;
+        req.response.headers.set('content-type', 'text/event-stream');
+        req.response.write(': connected\n\n');
+        req.response.write('event: alarm\ndata: {"state":"disarmed"}\n\n');
+        req.response.flush();
+      });
+
+      final client = OpenQiaraClient(
+        baseUrl: 'http://127.0.0.1:${server.port}',
+        adminPassword: '',
+      );
+
+      final uncaughtErrors = <Object>[];
+      final streamErrors = <Object>[];
+      final done = Completer<void>();
+
+      runZonedGuarded(() async {
+        try {
+          // Ordre 1 : annulation du CancelToken puis du StreamSubscription
+          final token1 = CancelToken();
+          final stream1 = await client.openEventsStream(token1);
+          final received1 = Completer<SseMessage>();
+          final sub1 = stream1.listen(
+            (msg) {
+              if (!received1.isCompleted) received1.complete(msg);
+            },
+            onError: streamErrors.add,
+          );
+          final firstMsg = await received1.future;
+          expect(firstMsg.event, 'alarm');
+
+          token1.cancel('Arrêt session');
+          await sub1.cancel();
+          await Future<void>.delayed(const Duration(milliseconds: 50));
+
+          // Ordre 2 : annulation du StreamSubscription puis du CancelToken
+          final token2 = CancelToken();
+          final stream2 = await client.openEventsStream(token2);
+          final received2 = Completer<SseMessage>();
+          final sub2 = stream2.listen(
+            (msg) {
+              if (!received2.isCompleted) received2.complete(msg);
+            },
+            onError: streamErrors.add,
+          );
+          await received2.future;
+
+          unawaited(sub2.cancel());
+          token2.cancel('Arrêt session');
+          await Future<void>.delayed(const Duration(milliseconds: 50));
+        } finally {
+          if (!done.isCompleted) done.complete();
+        }
+      }, (error, _) {
+        uncaughtErrors.add(error);
+        if (!done.isCompleted) done.complete();
+      });
+
+      await done.future;
+
+      expect(uncaughtErrors, isEmpty);
+      expect(streamErrors, isEmpty);
+    }, _PassthroughHttpOverrides());
+  });
 }
+
+class _PassthroughHttpOverrides extends HttpOverrides {}

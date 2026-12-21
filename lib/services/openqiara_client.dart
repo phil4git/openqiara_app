@@ -1,6 +1,5 @@
 import 'dart:convert';
 import 'package:dio/dio.dart';
-import '../models/app_settings.dart';
 import '../models/openqiara_models.dart';
 
 class SseMessage {
@@ -10,18 +9,22 @@ class SseMessage {
 }
 
 class OpenQiaraClient {
-  final AppSettings settings;
+  final String baseUrl;
+  final String adminPassword;
   final Dio _dio;
 
-  OpenQiaraClient(this.settings)
-      : _dio = Dio(
+  OpenQiaraClient({
+    required String baseUrl,
+    required this.adminPassword,
+  })  : baseUrl = baseUrl.trim().replaceAll(RegExp(r'/+$'), ''),
+        _dio = Dio(
           BaseOptions(
-            baseUrl: settings.normalizedBaseUrl,
+            baseUrl: baseUrl.trim().replaceAll(RegExp(r'/+$'), ''),
             connectTimeout: const Duration(seconds: 5),
             receiveTimeout: const Duration(seconds: 10),
             headers: {
               'Accept': 'application/json',
-              ...buildAuthHeaders(settings.adminPassword),
+              ...buildAuthHeaders(adminPassword),
             },
           ),
         );
@@ -30,6 +33,24 @@ class OpenQiaraClient {
     if (password.isEmpty) return {};
     final encoded = base64Encode(utf8.encode('admin:$password'));
     return {'Authorization': 'Basic $encoded'};
+  }
+
+  /// Normalise une adresse locale saisie par l'utilisateur (ex. `192.168.1.50` → `http://192.168.1.50`).
+  static String normalizeLocalCameraUrl(String hostOrIp) {
+    final trimmed = hostOrIp.trim().replaceAll(RegExp(r'/+$'), '');
+    if (trimmed.startsWith('http://') || trimmed.startsWith('https://')) {
+      return trimmed;
+    }
+    return 'http://$trimmed';
+  }
+
+  /// GET /api/v1/status : vérifie la connectivité et lit l'état du serveur openqiarad
+  Future<ServerStatus> fetchStatus() async {
+    final res = await _dio.get('/api/v1/status');
+    if (res.data is! Map) {
+      throw const FormatException('Réponse /api/v1/status invalide.');
+    }
+    return ServerStatus.fromJson(Map<String, dynamic>.from(res.data as Map));
   }
 
   /// GET /api/v1/alarm : lit l'état courant de l'alarme
@@ -105,13 +126,15 @@ class OpenQiaraClient {
     return {};
   }
 
-  /// PUT /api/v1/config/alarm : met à jour le paramètre shutter_follows ("away", "all", "none")
-  Future<void> setShutterFollows(String mode) async {
-    await _dio.put(
-      '/api/v1/config/alarm',
-      data: {'shutter_follows': mode},
-    );
+  /// PUT /api/v1/config/alarm : modification partielle de la configuration d'alarme / sirène
+  Future<void> updateAlarmConfig(Map<String, dynamic> body) async {
+    if (body.isEmpty) return;
+    await _dio.put('/api/v1/config/alarm', data: body);
   }
+
+  /// PUT /api/v1/config/alarm : met à jour le paramètre shutter_follows ("away", "all", "none")
+  Future<void> setShutterFollows(String mode) =>
+      updateAlarmConfig({'shutter_follows': mode});
 
   /// GET /api/v1/config/update : lit l'état des mises à jour automatiques
   Future<bool> fetchAutoUpdate() async {
@@ -132,6 +155,71 @@ class OpenQiaraClient {
       return (res.data as Map)['auto'] as bool;
     }
     return auto;
+  }
+
+  /// GET /api/v1/config/web : lit l'état de l'interface web embarquée
+  Future<bool> fetchWebEnabled() async {
+    final res = await _dio.get('/api/v1/config/web');
+    if (res.data is Map) {
+      return (res.data as Map)['enabled'] == true;
+    }
+    return false;
+  }
+
+  /// PUT /api/v1/config/web : active ou désactive l'interface web embarquée.
+  /// Retourne `true` si le serveur indique `restart_required: true`.
+  Future<bool> setWebEnabled(bool enabled) async {
+    final res = await _dio.put(
+      '/api/v1/config/web',
+      data: {'enabled': enabled},
+    );
+    if (res.data is Map) {
+      return (res.data as Map)['restart_required'] == true;
+    }
+    return false;
+  }
+
+  /// GET /api/v1/config/homekit : lit la configuration HomeKit (`pin` masqué)
+  Future<Map<String, dynamic>> fetchHomeKitConfig() async {
+    final res = await _dio.get('/api/v1/config/homekit');
+    if (res.data is Map) {
+      return Map<String, dynamic>.from(res.data as Map);
+    }
+    return {};
+  }
+
+  /// PUT /api/v1/config/homekit : active ou désactive HomeKit tout en préservant
+  /// les champs existants (`pin` masqué, `name`, `camera`).
+  Future<void> setHomeKitEnabled(
+    bool enabled, {
+    Map<String, dynamic>? currentConfig,
+  }) async {
+    final payload = <String, dynamic>{
+      if (currentConfig != null) ...currentConfig,
+      'enabled': enabled,
+    };
+    await _dio.put('/api/v1/config/homekit', data: payload);
+  }
+
+  /// GET /api/v1/config/camera : lit l'orientation de la caméra (`upside_down`)
+  Future<bool> fetchCameraUpsideDown() async {
+    final res = await _dio.get('/api/v1/config/camera');
+    if (res.data is Map) {
+      return (res.data as Map)['upside_down'] == true;
+    }
+    return false;
+  }
+
+  /// PUT /api/v1/config/camera : retourne l'image de 180° sur tous les flux
+  Future<bool> setCameraUpsideDown(bool upsideDown) async {
+    final res = await _dio.put(
+      '/api/v1/config/camera',
+      data: {'upside_down': upsideDown},
+    );
+    if (res.data is Map && (res.data as Map)['upside_down'] is bool) {
+      return (res.data as Map)['upside_down'] as bool;
+    }
+    return upsideDown;
   }
 
   /// PUT /api/v1/config/admin : modifie le mot de passe admin de la caméra (8 car. min.)
@@ -203,34 +291,57 @@ class OpenQiaraClient {
       ),
     );
 
+    final byteStream = response.data!.stream
+        .handleError(
+          (_) {},
+          test: (error) =>
+              cancelToken.isCancelled ||
+              (error is DioException && error.type == DioExceptionType.cancel),
+        )
+        .cast<List<int>>();
+
     return _parseSseLines(
-      response.data!.stream
-          .cast<List<int>>()
-          .transform(utf8.decoder)
-          .transform(const LineSplitter()),
+      byteStream.transform(utf8.decoder).transform(const LineSplitter()),
+      cancelToken: cancelToken,
     );
   }
 
-  Stream<SseMessage> _parseSseLines(Stream<String> lines) async* {
+  Stream<SseMessage> _parseSseLines(
+    Stream<String> lines, {
+    CancelToken? cancelToken,
+  }) async* {
     String event = '';
     final dataBuffer = StringBuffer();
 
-    await for (final line in lines) {
-      if (line.startsWith(':')) {
-        // Commentaire serveur (: connected ou ping 30s)
-        continue;
-      } else if (line.startsWith('event:')) {
-        event = line.substring(6).trim();
-      } else if (line.startsWith('data:')) {
-        if (dataBuffer.isNotEmpty) dataBuffer.write('\n');
-        dataBuffer.write(line.substring(5).trim());
-      } else if (line.isEmpty) {
-        if (dataBuffer.isNotEmpty) {
-          yield SseMessage(event, dataBuffer.toString());
-          event = '';
-          dataBuffer.clear();
+    try {
+      await for (final line in lines) {
+        if (line.startsWith(':')) {
+          // Commentaire serveur (: connected ou ping 30s)
+          continue;
+        } else if (line.startsWith('event:')) {
+          event = line.substring(6).trim();
+        } else if (line.startsWith('data:')) {
+          if (dataBuffer.isNotEmpty) dataBuffer.write('\n');
+          dataBuffer.write(line.substring(5).trim());
+        } else if (line.isEmpty) {
+          if (dataBuffer.isNotEmpty) {
+            yield SseMessage(event, dataBuffer.toString());
+            event = '';
+            dataBuffer.clear();
+          }
         }
       }
+    } on DioException catch (e) {
+      if (e.type == DioExceptionType.cancel ||
+          (cancelToken?.isCancelled ?? false)) {
+        return;
+      }
+      rethrow;
+    } catch (_) {
+      if (cancelToken?.isCancelled ?? false) {
+        return;
+      }
+      rethrow;
     }
   }
 

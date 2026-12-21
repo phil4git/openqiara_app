@@ -5,7 +5,9 @@ Le squelette complet et modulaire de l'application a été rédigé et compile e
 
 *   `pubspec.yaml` : Dépendances configurées (`dio`, `flutter_riverpod`, `flutter_secure_storage`, `media_kit`, `media_kit_video`, `media_kit_libs_video`).
 *   `lib/main.dart` : Initialisation `MediaKit.ensureInitialized()`, `ProviderScope` et thème Material 3 adaptatif clair/sombre.
-*   `lib/models/app_settings.dart` : Gestion de `baseUrl`, `adminPassword`, `streamUrl` et fallback automatique vers `/stream/HLS_TEST.m3u8`.
+*   `lib/models/app_settings.dart` : Gestion de `serverId` (32 hex, 8 blocs de 4 `XXXX-...-XXXX`), `adminPassword` et `backgroundMonitoring`.
+*   `lib/services/ip_resolver_client.dart` : Résolution de l'IP du serveur OpenQiara par IP fixe `GET https://15.236.93.108:6328/api/ip/{id}` (TLS validé par `assets/certs/root.crt`) → `http://<ip>:8353` (flux HLS `http://<ip>:8353/stream/720p/HLS_TEST.m3u8`) + décodage QR code octet/caractère → hexadécimal.
+*   `lib/ui/qr_scanner_screen.dart` : Scanner QR code (`mobile_scanner`) accessible depuis l'onglet Réglages pour remplir automatiquement l'ID de la caméra.
 *   `lib/models/openqiara_models.dart` : Modèles typés `AlarmStateValue`, `AlarmCommand`, `ServerStatus`, `AlarmStatus`, `Sensor` (avec `mergeJson` pour patchs SSE), `KpdCode`, `KpdCodesResponse`.
 *   `lib/services/settings_storage.dart` : Persistance chiffrée via `flutter_secure_storage` (incluant `backgroundMonitoring`).
 *   `lib/services/notification_service.dart` : Notifications locales (`flutter_local_notifications` — canal urgent sur `triggered` avec résolution du capteur déclencheur, canal standard sur `disarmed` / `armed_night` / `armed_away`) + pilotage du Foreground Service Android natif (`OpenQiaraMonitorService.kt` via `MethodChannel`).

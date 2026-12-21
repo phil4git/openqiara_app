@@ -28,6 +28,8 @@
 	<true/>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>Accès requis pour communiquer avec votre centrale OpenQiara et la caméra sur le réseau local.</string>
+	<key>NSCameraUsageDescription</key>
+	<string>Accès requis pour scanner le QR code d'identifiant de votre caméra OpenQiara.</string>
 	<key>NSAppTransportSecurity</key>
 	<dict>
 		<key>NSAllowsLocalNetworking</key>

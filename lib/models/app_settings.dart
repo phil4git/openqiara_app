@@ -1,43 +1,90 @@
+import '../services/ip_resolver_client.dart';
+
+/// Mode de connexion à la caméra OpenQiara choisi lors du parcours d'association.
+enum CameraConnectionMode {
+  /// Réseau local uniquement : `http://<IP LOCALE>` (port 80).
+  localOnly('local_only'),
+
+  /// Accès extérieur par IP publique fixe : `http://<IP FIXE>:8353`.
+  fixedPublicIp('fixed_public_ip'),
+
+  /// Accès extérieur par nom de domaine : `http://<NOM DE DOMAINE>:8353`.
+  domainName('domain_name'),
+
+  /// Accès extérieur via l'annuaire dynamique ID-IP-OQ (`GET /api/ip/{id}`).
+  dynamicIdIpOq('dynamic_id_ip_oq');
+
+  final String storageValue;
+  const CameraConnectionMode(this.storageValue);
+
+  static CameraConnectionMode fromStorage(String? value) {
+    return CameraConnectionMode.values.firstWhere(
+      (e) => e.storageValue == value,
+      orElse: () => CameraConnectionMode.dynamicIdIpOq,
+    );
+  }
+}
+
 class AppSettings {
-  final String baseUrl;
+  final String serverId;
   final String adminPassword;
-  final String streamUrl;
   final bool backgroundMonitoring;
+  final CameraConnectionMode connectionMode;
+  final String directBaseUrl;
+  final String localCameraIp;
 
   const AppSettings({
-    required this.baseUrl,
+    required this.serverId,
     required this.adminPassword,
-    required this.streamUrl,
     this.backgroundMonitoring = true,
+    this.connectionMode = CameraConnectionMode.dynamicIdIpOq,
+    this.directBaseUrl = '',
+    this.localCameraIp = '',
   });
 
   const AppSettings.empty()
-      : baseUrl = '',
+      : serverId = '',
         adminPassword = '',
-        streamUrl = '',
-        backgroundMonitoring = true;
+        backgroundMonitoring = true,
+        connectionMode = CameraConnectionMode.dynamicIdIpOq,
+        directBaseUrl = '',
+        localCameraIp = '';
 
-  bool get isConfigured => baseUrl.trim().isNotEmpty;
+  bool get usesDynamicDirectory =>
+      connectionMode == CameraConnectionMode.dynamicIdIpOq;
 
-  String get normalizedBaseUrl =>
-      baseUrl.trim().replaceAll(RegExp(r'/+$'), '');
+  bool get isConfigured => usesDynamicDirectory
+      ? IpResolverClient.isValidServerId(serverId)
+      : directBaseUrl.trim().isNotEmpty;
 
-  String get effectiveStreamUrl =>
-      streamUrl.trim().isNotEmpty
-          ? streamUrl.trim()
-          : '$normalizedBaseUrl/stream/HLS_TEST.m3u8';
+  String get normalizedServerId => IpResolverClient.normalizeServerId(serverId);
+
+  /// Retourne l'IP locale connue de la caméra (si enregistrée ou issue du mode local).
+  String get knownLocalCameraIp {
+    final stored = IpResolverClient.extractCleanHost(localCameraIp);
+    if (stored.isNotEmpty) return stored;
+    if (connectionMode == CameraConnectionMode.localOnly &&
+        directBaseUrl.trim().isNotEmpty) {
+      return IpResolverClient.extractCleanHost(directBaseUrl);
+    }
+    return '';
+  }
 
   AppSettings copyWith({
-    String? baseUrl,
+    String? serverId,
     String? adminPassword,
-    String? streamUrl,
     bool? backgroundMonitoring,
+    CameraConnectionMode? connectionMode,
+    String? directBaseUrl,
+    String? localCameraIp,
   }) {
     return AppSettings(
-      baseUrl: baseUrl ?? this.baseUrl,
+      serverId: serverId ?? this.serverId,
       adminPassword: adminPassword ?? this.adminPassword,
-      streamUrl: streamUrl ?? this.streamUrl,
       backgroundMonitoring: backgroundMonitoring ?? this.backgroundMonitoring,
+      connectionMode: connectionMode ?? this.connectionMode,
+      directBaseUrl: directBaseUrl ?? this.directBaseUrl,
+      localCameraIp: localCameraIp ?? this.localCameraIp,
     );
   }
 }
