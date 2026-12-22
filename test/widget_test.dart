@@ -566,15 +566,16 @@ void main() {
     );
     expect(validerButton().onPressed, isNull);
 
-    final option3Finder = find.textContaining(
-      'Expérimental : Je souhaite qu\'openqiara enregistre automatiquement mon IP publique',
+    final option3Finder = find.text(
+      'Expérimental : l\'application OpenQiara enregistre automatiquement mon IP publique. '
+      'Dans le cas d\'une IP dynamique, renouveler l\'association avec la caméra quand l\'IP aura été modifiée par l\'opérateur.',
     );
     await tester.ensureVisible(option3Finder);
     await tester.tap(option3Finder);
     await tester.pumpAndSettle();
     expect(
       find.textContaining('Une règle de type NAT est crée dans la box internet'),
-      findsOneWidget,
+      findsNothing,
     );
     expect(validerButton().onPressed, isNotNull);
 
@@ -696,7 +697,7 @@ void main() {
     await tester.pumpAndSettle();
     expect(
       find.textContaining('Aucun accès depuis Internet n\'est ouvert'),
-      findsOneWidget,
+      findsNothing,
     );
     await tester.tap(find.text('Valider'));
     await tester.pumpAndSettle();
@@ -904,7 +905,7 @@ void main() {
     await tester.pumpAndSettle();
 
     final option3Finder = find.textContaining(
-      'Expérimental : Je souhaite qu\'openqiara enregistre automatiquement mon IP publique',
+      'Expérimental : l\'application OpenQiara enregistre automatiquement mon IP publique',
     );
     await tester.ensureVisible(option3Finder);
     await tester.tap(option3Finder);

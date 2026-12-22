@@ -1195,27 +1195,6 @@ class _AssociateCameraDialogState
                   'Réseau local uniquement (sans accès depuis Internet)',
                 ),
               ),
-              if (_selectedMode == CameraConnectionMode.localOnly) ...[
-                Padding(
-                  padding: const EdgeInsets.only(bottom: 10),
-                  child: Container(
-                    padding: const EdgeInsets.all(10),
-                    decoration: BoxDecoration(
-                      color:
-                          scheme.surfaceContainerHighest.withValues(alpha: 0.5),
-                      borderRadius: BorderRadius.circular(8),
-                    ),
-                    child: Text(
-                      'Aucun accès depuis Internet n\'est ouvert vers votre réseau local. '
-                      'L\'application mobile ne fonctionnera pas en dehors de votre réseau local.',
-                      style: theme.textTheme.bodySmall?.copyWith(
-                        color: scheme.onSurfaceVariant,
-                        height: 1.35,
-                      ),
-                    ),
-                  ),
-                ),
-              ],
               const RadioListTile<CameraConnectionMode>(
                 value: CameraConnectionMode.fixedPublicIp,
                 contentPadding: EdgeInsets.zero,
@@ -1281,34 +1260,13 @@ class _AssociateCameraDialogState
                 contentPadding: EdgeInsets.zero,
                 dense: true,
                 title: Text(
-                  'Expérimental : Je souhaite qu\'openqiara enregistre automatiquement mon IP publique (fixe ou dynamique). '
-                  'J\'ai vérifié que la version d\'openqiara installé dans la caméra, peut gérer les IP dynamiques.',
+                  'Expérimental : l\'application OpenQiara enregistre automatiquement mon IP publique. '
+                  'Dans le cas d\'une IP dynamique, renouveler l\'association avec la caméra quand l\'IP aura été modifiée par l\'opérateur.',
                 ),
               ),
             ],
           ),
         ),
-        if (_selectedMode != null &&
-            _selectedMode != CameraConnectionMode.localOnly) ...[
-          const SizedBox(height: 8),
-          Container(
-            padding: const EdgeInsets.all(10),
-            decoration: BoxDecoration(
-              color: scheme.surfaceContainerHighest.withValues(alpha: 0.5),
-              borderRadius: BorderRadius.circular(8),
-            ),
-            child: Text(
-              'L\'application accèdera à la caméra à partir d\'Internet. '
-              'Ceci implique de donner accès à la caméra à partir d\'Internet :\n'
-              '- Une règle de type NAT est crée dans la box internet\n'
-              '- L\'adresse IP publique de la caméra peut être enregistrée sur un serveur du développeur',
-              style: theme.textTheme.bodySmall?.copyWith(
-                color: scheme.onSurfaceVariant,
-                height: 1.35,
-              ),
-            ),
-          ),
-        ],
       ],
     );
   }
