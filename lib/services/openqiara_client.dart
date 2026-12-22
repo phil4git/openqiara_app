@@ -222,6 +222,15 @@ class OpenQiaraClient {
     return upsideDown;
   }
 
+  /// GET /api/v1/config/admin : indique si un mot de passe admin est défini sur la caméra
+  Future<bool?> fetchAdminPasswordSet() async {
+    final res = await _dio.get('/api/v1/config/admin');
+    if (res.data is Map && (res.data as Map)['password_set'] is bool) {
+      return (res.data as Map)['password_set'] as bool;
+    }
+    return null;
+  }
+
   /// PUT /api/v1/config/admin : modifie le mot de passe admin de la caméra (8 car. min.)
   Future<void> setAdminPassword(String password) async {
     await _dio.put(

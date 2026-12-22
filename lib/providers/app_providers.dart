@@ -23,13 +23,26 @@ final ipResolverProvider = Provider<IpResolverClient>(
   (ref) => IpResolverClient(),
 );
 
+enum CameraAuthProbeState {
+  /// Caméra joignable sans mot de passe (aucun mot de passe admin défini).
+  noPasswordRequired,
+
+  /// Caméra joignable et authentifiée avec le mot de passe admin fourni.
+  authenticated,
+
+  /// Caméra joignable mais accès refusé (401/403) : mot de passe admin requis.
+  passwordRequired,
+}
+
 class LocalCameraProbeResult {
-  final ServerStatus status;
+  final ServerStatus? status;
   final String cameraIp;
+  final CameraAuthProbeState authState;
 
   const LocalCameraProbeResult({
-    required this.status,
+    this.status,
     required this.cameraIp,
+    this.authState = CameraAuthProbeState.noPasswordRequired,
   });
 }
 
@@ -38,38 +51,94 @@ typedef LocalCameraProbe = Future<LocalCameraProbeResult> Function(
   String adminPassword,
 });
 
-/// Sonde de connectivité locale vers `GET <baseUrl>/api/v1/status` d'openqiarad
-/// et résout l'adresse IPv4 locale de la caméra (utile pour le mode réseau local uniquement).
+typedef LocalCameraSetAdminPassword = Future<void> Function(
+  String baseUrl,
+  String newPassword,
+);
+
+/// Sonde de connectivité locale vers `GET <baseUrl>/api/v1/status` d'openqiarad,
+/// détecte si un mot de passe admin est exigé (401/403) ou absent, et résout l'IPv4 locale.
 final localCameraProbeProvider = Provider<LocalCameraProbe>(
   (ref) => (String baseUrl, {String adminPassword = ''}) async {
-    final status = await OpenQiaraClient(
-      baseUrl: baseUrl,
-      adminPassword: adminPassword,
-    ).fetchStatus();
-
     final host = Uri.tryParse(baseUrl)?.host ?? '';
-    var resolvedIp = host;
-    final parsed = InternetAddress.tryParse(host);
-    if (parsed != null) {
-      resolvedIp = parsed.address;
-    } else if (host.isNotEmpty) {
-      try {
-        final addrs = await InternetAddress.lookup(
-          host,
-          type: InternetAddressType.IPv4,
-        );
-        if (addrs.isNotEmpty) {
-          resolvedIp = addrs.first.address;
+
+    Future<String> resolveIp() async {
+      var resolvedIp = host;
+      final parsed = InternetAddress.tryParse(host);
+      if (parsed != null) {
+        resolvedIp = parsed.address;
+      } else if (host.isNotEmpty) {
+        try {
+          final addrs = await InternetAddress.lookup(
+            host,
+            type: InternetAddressType.IPv4,
+          );
+          if (addrs.isNotEmpty) {
+            resolvedIp = addrs.first.address;
+          }
+        } catch (_) {
+          // Garde l'hôte en repli si la résolution IPv4 échoue
         }
-      } catch (_) {
-        // Garde l'hôte en repli si la résolution IPv4 échoue
       }
+      return resolvedIp;
     }
 
-    return LocalCameraProbeResult(
-      status: status,
-      cameraIp: resolvedIp,
+    final client = OpenQiaraClient(
+      baseUrl: baseUrl,
+      adminPassword: adminPassword,
     );
+
+    try {
+      final status = await client.fetchStatus();
+      final resolvedIp = await resolveIp();
+
+      if (adminPassword.isEmpty) {
+        return LocalCameraProbeResult(
+          status: status,
+          cameraIp: resolvedIp,
+          authState: CameraAuthProbeState.noPasswordRequired,
+        );
+      }
+
+      // Un mot de passe était déjà connu : vérifie si l'authentification est
+      // activée côté caméra (sinon la caméra est ouverte et sans mot de passe).
+      bool? passwordSet;
+      try {
+        passwordSet = await client.fetchAdminPasswordSet();
+      } catch (_) {
+        passwordSet = null;
+      }
+
+      return LocalCameraProbeResult(
+        status: status,
+        cameraIp: resolvedIp,
+        authState: passwordSet == false
+            ? CameraAuthProbeState.noPasswordRequired
+            : CameraAuthProbeState.authenticated,
+      );
+    } on DioException catch (e) {
+      final code = e.response?.statusCode;
+      if (code == 401 || code == 403) {
+        final resolvedIp = await resolveIp();
+        return LocalCameraProbeResult(
+          status: null,
+          cameraIp: resolvedIp,
+          authState: CameraAuthProbeState.passwordRequired,
+        );
+      }
+      rethrow;
+    }
+  },
+);
+
+/// Configure un nouveau mot de passe admin sur une caméra locale ouverte (`PUT /api/v1/config/admin`).
+final localCameraSetAdminPasswordProvider =
+    Provider<LocalCameraSetAdminPassword>(
+  (ref) => (String baseUrl, String newPassword) async {
+    await OpenQiaraClient(
+      baseUrl: baseUrl,
+      adminPassword: '',
+    ).setAdminPassword(newPassword);
   },
 );
 

@@ -894,6 +894,7 @@ Future<CameraAssociationResult?> showCameraAssociationDialog(
 enum _AssociationStep {
   enterId,
   checkCameraConnection,
+  adminPassword,
   connectionMode,
   natPortForwarding,
   declareId,
@@ -923,8 +924,10 @@ class _AssociateCameraDialogState
   late final TextEditingController _localIpCtrl = TextEditingController(
     text: IpResolverClient.extractCleanHost(widget.initialLocalIp),
   );
-  late final TextEditingController _adminPasswordCtrl =
-      TextEditingController(text: widget.adminPassword);
+  final _step3FormKey = GlobalKey<FormState>();
+  final _newAdminPasswordCtrl = TextEditingController();
+  final _confirmAdminPasswordCtrl = TextEditingController();
+  final _existingAdminPasswordCtrl = TextEditingController();
 
   _AssociationStep _step = _AssociationStep.enterId;
   bool _cancelled = false;
@@ -934,15 +937,24 @@ class _AssociateCameraDialogState
 
   // Étape 2 : vérification de connectivité locale
   bool _step2Busy = false;
-  bool _obscureAdminPassword = true;
   String? _step2Error;
   String? _localIpValidationError;
   String _validatedLocalCameraIp = '';
+  String _validatedLocalCameraUrl = '';
 
-  // Étape 3 : choix du mode de connexion (4 options)
+  // Étape 3 : mot de passe admin (création si absent, saisie si configuré)
+  bool _step3CreatePasswordMode = false;
+  bool _step3Busy = false;
+  String? _step3Error;
+  bool _obscureNewAdminPassword = true;
+  bool _obscureConfirmAdminPassword = true;
+  bool _obscureExistingAdminPassword = true;
+  late String _validatedAdminPassword = widget.adminPassword;
+
+  // Étape 4 : choix du mode de connexion (4 options)
   CameraConnectionMode? _selectedMode;
 
-  // Étape 4 : déclaration OpenQiara / finalisation
+  // Étape 6 : déclaration OpenQiara / finalisation
   bool _step4Busy = false;
   bool _step4Success = false;
   String? _step4Error;
@@ -951,7 +963,7 @@ class _AssociateCameraDialogState
 
   bool get _isIdValid => IpResolverClient.isValidServerId(_idCtrl.text);
 
-  bool get _isStep3ModeValid => switch (_selectedMode) {
+  bool get _isStep4ModeValid => switch (_selectedMode) {
         CameraConnectionMode.localOnly => true,
         CameraConnectionMode.fixedPublicIp =>
           IpResolverClient.isValidIpAddress(_fixedIpCtrl.text),
@@ -968,7 +980,9 @@ class _AssociateCameraDialogState
     _domainCtrl.dispose();
     _idCtrl.dispose();
     _localIpCtrl.dispose();
-    _adminPasswordCtrl.dispose();
+    _newAdminPasswordCtrl.dispose();
+    _confirmAdminPasswordCtrl.dispose();
+    _existingAdminPasswordCtrl.dispose();
     super.dispose();
   }
 
@@ -1029,7 +1043,7 @@ class _AssociateCameraDialogState
       final probe = ref.read(localCameraProbeProvider);
       final result = await probe(
         targetUrl,
-        adminPassword: _adminPasswordCtrl.text,
+        adminPassword: widget.adminPassword,
       );
       if (!mounted || _cancelled) return;
       final resolvedLocalIp = IpResolverClient.extractCleanHost(result.cameraIp);
@@ -1039,10 +1053,39 @@ class _AssociateCameraDialogState
             .saveLocalCameraIp(resolvedLocalIp);
       }
       if (!mounted || _cancelled) return;
+
+      final localUrl = resolvedLocalIp.isNotEmpty
+          ? IpResolverClient.buildLocalCameraBaseUrl(resolvedLocalIp)
+          : targetUrl;
+
       setState(() {
         _step2Busy = false;
         _validatedLocalCameraIp = resolvedLocalIp;
-        _step = _AssociationStep.connectionMode;
+        _validatedLocalCameraUrl = localUrl;
+        _step3Busy = false;
+
+        switch (result.authState) {
+          case CameraAuthProbeState.authenticated:
+            _validatedAdminPassword = widget.adminPassword;
+            _step3Error = null;
+            _step = _AssociationStep.connectionMode;
+            break;
+          case CameraAuthProbeState.noPasswordRequired:
+            _step3CreatePasswordMode = true;
+            _newAdminPasswordCtrl.clear();
+            _confirmAdminPasswordCtrl.clear();
+            _step3Error = null;
+            _step = _AssociationStep.adminPassword;
+            break;
+          case CameraAuthProbeState.passwordRequired:
+            _step3CreatePasswordMode = false;
+            _existingAdminPasswordCtrl.clear();
+            _step3Error = widget.adminPassword.isNotEmpty
+                ? 'Le mot de passe enregistré a été refusé par la caméra.'
+                : null;
+            _step = _AssociationStep.adminPassword;
+            break;
+        }
       });
     } catch (e) {
       if (!mounted || _cancelled) return;
@@ -1060,13 +1103,83 @@ class _AssociateCameraDialogState
     }
   }
 
-  void _validateStep3Mode() {
-    if (!_isStep3ModeValid) return;
+  Future<void> _validateStep3AdminPassword() async {
+    if (_step3Busy) return;
+    if (!(_step3FormKey.currentState?.validate() ?? false)) return;
+
+    setState(() {
+      _step3Busy = true;
+      _step3Error = null;
+    });
+
+    if (_step3CreatePasswordMode) {
+      final newPassword = _newAdminPasswordCtrl.text;
+      try {
+        await ref.read(localCameraSetAdminPasswordProvider)(
+          _validatedLocalCameraUrl,
+          newPassword,
+        );
+        if (!mounted || _cancelled) return;
+        setState(() {
+          _step3Busy = false;
+          _validatedAdminPassword = newPassword;
+          _step = _AssociationStep.connectionMode;
+        });
+      } catch (e) {
+        if (!mounted || _cancelled) return;
+        final details = e is DioException
+            ? OpenQiaraClient.formatDioError(e)
+            : e.toString();
+        setState(() {
+          _step3Busy = false;
+          _step3Error =
+              'Impossible de configurer le mot de passe admin ($details).';
+        });
+      }
+      return;
+    }
+
+    final candidatePassword = _existingAdminPasswordCtrl.text;
+    try {
+      final result = await ref.read(localCameraProbeProvider)(
+        _validatedLocalCameraUrl,
+        adminPassword: candidatePassword,
+      );
+      if (!mounted || _cancelled) return;
+
+      if (result.authState == CameraAuthProbeState.passwordRequired) {
+        setState(() {
+          _step3Busy = false;
+          _step3Error =
+              'Mot de passe admin refusé par la caméra. Veuillez réessayer.';
+        });
+        return;
+      }
+
+      setState(() {
+        _step3Busy = false;
+        _validatedAdminPassword = candidatePassword;
+        _step = _AssociationStep.connectionMode;
+      });
+    } catch (e) {
+      if (!mounted || _cancelled) return;
+      final details = e is DioException
+          ? OpenQiaraClient.formatDioError(e)
+          : e.toString();
+      setState(() {
+        _step3Busy = false;
+        _step3Error = 'Erreur lors de la vérification du mot de passe ($details).';
+      });
+    }
+  }
+
+  void _validateStep4Mode() {
+    if (!_isStep4ModeValid) return;
     if (_selectedMode == CameraConnectionMode.localOnly) {
       setState(() {
         _step = _AssociationStep.declareId;
       });
-      unawaited(_runStep5Declaration());
+      unawaited(_runStep6Declaration());
       return;
     }
     setState(() {
@@ -1074,14 +1187,14 @@ class _AssociateCameraDialogState
     });
   }
 
-  void _validateStep4Nat() {
+  void _validateStep5Nat() {
     setState(() {
       _step = _AssociationStep.declareId;
     });
-    unawaited(_runStep5Declaration());
+    unawaited(_runStep6Declaration());
   }
 
-  Future<void> _runStep5Declaration() async {
+  Future<void> _runStep6Declaration() async {
     if (_selectedMode == CameraConnectionMode.localOnly) {
       setState(() {
         _finalMode = CameraConnectionMode.localOnly;
@@ -1149,18 +1262,179 @@ class _AssociateCameraDialogState
 
   String get _stepSubtitle => switch (_step) {
         _AssociationStep.enterId =>
-          'Étape 1/5 — Identifiant de la caméra',
+          'Étape 1/6 — Identifiant de la caméra',
         _AssociationStep.checkCameraConnection =>
-          'Étape 2/5 — Connexion à la caméra',
+          'Étape 2/6 — Connexion à la caméra',
+        _AssociationStep.adminPassword =>
+          'Étape 3/6 — Mot de passe admin',
         _AssociationStep.connectionMode =>
-          'Étape 3/5 — Mode de connexion',
+          'Étape 4/6 — Mode de connexion',
         _AssociationStep.natPortForwarding =>
-          'Étape 4/5 — Redirection de port (NAT)',
+          'Étape 5/6 — Redirection de port (NAT)',
         _AssociationStep.declareId =>
-          'Étape 5/5 — Déclaration OpenQiara',
+          'Étape 6/6 — Déclaration OpenQiara',
       };
 
-  Widget _buildStep3Mode(BuildContext context) {
+  Widget _buildStep3AdminPassword(BuildContext context) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+
+    if (_step3CreatePasswordMode) {
+      return Form(
+        key: _step3FormKey,
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Text(
+              'Nouveau mot de passe de la caméra',
+              style: theme.textTheme.titleSmall?.copyWith(
+                fontWeight: FontWeight.w700,
+              ),
+            ),
+            const SizedBox(height: 12),
+            TextFormField(
+              controller: _newAdminPasswordCtrl,
+              enabled: !_step3Busy,
+              obscureText: _obscureNewAdminPassword,
+              autofocus: true,
+              textInputAction: TextInputAction.next,
+              decoration: InputDecoration(
+                labelText: 'Mot de passe admin',
+                helperText: '8 caractères minimum',
+                border: const OutlineInputBorder(),
+                suffixIcon: IconButton(
+                  icon: Icon(
+                    _obscureNewAdminPassword
+                        ? Icons.visibility
+                        : Icons.visibility_off,
+                  ),
+                  onPressed: () => setState(
+                    () => _obscureNewAdminPassword = !_obscureNewAdminPassword,
+                  ),
+                ),
+              ),
+              validator: (v) {
+                if (v == null || v.length < 8) {
+                  return 'Minimum 8 caractères requis.';
+                }
+                return null;
+              },
+            ),
+            const SizedBox(height: 12),
+            TextFormField(
+              controller: _confirmAdminPasswordCtrl,
+              enabled: !_step3Busy,
+              obscureText: _obscureConfirmAdminPassword,
+              textInputAction: TextInputAction.done,
+              decoration: InputDecoration(
+                labelText: 'Confirmation du mot de passe',
+                border: const OutlineInputBorder(),
+                suffixIcon: IconButton(
+                  icon: Icon(
+                    _obscureConfirmAdminPassword
+                        ? Icons.visibility
+                        : Icons.visibility_off,
+                  ),
+                  onPressed: () => setState(
+                    () => _obscureConfirmAdminPassword =
+                        !_obscureConfirmAdminPassword,
+                  ),
+                ),
+              ),
+              validator: (v) {
+                if (v != _newAdminPasswordCtrl.text) {
+                  return 'Les mots de passe ne correspondent pas.';
+                }
+                return null;
+              },
+              onFieldSubmitted: (_) => _validateStep3AdminPassword(),
+            ),
+            if (_step3Error != null) ...[
+              const SizedBox(height: 12),
+              Container(
+                padding: const EdgeInsets.all(10),
+                decoration: BoxDecoration(
+                  color: scheme.errorContainer.withValues(alpha: 0.5),
+                  borderRadius: BorderRadius.circular(8),
+                ),
+                child: Text(
+                  _step3Error!,
+                  style: theme.textTheme.bodySmall?.copyWith(
+                    color: scheme.onErrorContainer,
+                  ),
+                ),
+              ),
+            ],
+          ],
+        ),
+      );
+    }
+
+    return Form(
+      key: _step3FormKey,
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Text(
+            'Saisir le mot de passe admin',
+            style: theme.textTheme.titleSmall?.copyWith(
+              fontWeight: FontWeight.w700,
+            ),
+          ),
+          const SizedBox(height: 12),
+          TextFormField(
+            controller: _existingAdminPasswordCtrl,
+            enabled: !_step3Busy,
+            obscureText: _obscureExistingAdminPassword,
+            autofocus: true,
+            textInputAction: TextInputAction.done,
+            decoration: InputDecoration(
+              labelText: 'Mot de passe admin',
+              border: const OutlineInputBorder(),
+              suffixIcon: IconButton(
+                icon: Icon(
+                  _obscureExistingAdminPassword
+                      ? Icons.visibility
+                      : Icons.visibility_off,
+                ),
+                onPressed: () => setState(
+                  () => _obscureExistingAdminPassword =
+                      !_obscureExistingAdminPassword,
+                ),
+              ),
+            ),
+            validator: (v) {
+              if (v == null || v.isEmpty) {
+                return 'Veuillez saisir le mot de passe admin.';
+              }
+              return null;
+            },
+            onFieldSubmitted: (_) => _validateStep3AdminPassword(),
+          ),
+          if (_step3Error != null) ...[
+            const SizedBox(height: 12),
+            Container(
+              padding: const EdgeInsets.all(10),
+              decoration: BoxDecoration(
+                color: scheme.errorContainer.withValues(alpha: 0.5),
+                borderRadius: BorderRadius.circular(8),
+              ),
+              child: Text(
+                _step3Error!,
+                style: theme.textTheme.bodySmall?.copyWith(
+                  color: scheme.onErrorContainer,
+                ),
+              ),
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+
+  Widget _buildStep4Mode(BuildContext context) {
     final theme = Theme.of(context);
     final scheme = theme.colorScheme;
     final hintColor = scheme.onSurfaceVariant.withValues(alpha: 0.45);
@@ -1221,7 +1495,7 @@ class _AssociateCameraDialogState
                       border: const OutlineInputBorder(),
                     ),
                     onChanged: (_) => setState(() {}),
-                    onFieldSubmitted: (_) => _validateStep3Mode(),
+                    onFieldSubmitted: (_) => _validateStep4Mode(),
                   ),
                 ),
               ],
@@ -1251,7 +1525,7 @@ class _AssociateCameraDialogState
                       border: const OutlineInputBorder(),
                     ),
                     onChanged: (_) => setState(() {}),
-                    onFieldSubmitted: (_) => _validateStep3Mode(),
+                    onFieldSubmitted: (_) => _validateStep4Mode(),
                   ),
                 ),
               ],
@@ -1358,28 +1632,6 @@ class _AssociateCameraDialogState
           ],
         ),
         const SizedBox(height: 16),
-        TextFormField(
-          controller: _adminPasswordCtrl,
-          enabled: !_step2Busy,
-          obscureText: _obscureAdminPassword,
-          textInputAction: TextInputAction.next,
-          decoration: InputDecoration(
-            labelText: 'Mot de passe admin (optionnel)',
-            floatingLabelBehavior: FloatingLabelBehavior.always,
-            border: const OutlineInputBorder(),
-            suffixIcon: IconButton(
-              icon: Icon(
-                _obscureAdminPassword
-                    ? Icons.visibility
-                    : Icons.visibility_off,
-              ),
-              onPressed: () => setState(
-                () => _obscureAdminPassword = !_obscureAdminPassword,
-              ),
-            ),
-          ),
-        ),
-        const SizedBox(height: 12),
         TextFormField(
           controller: _localIpCtrl,
           enabled: !_step2Busy,
@@ -1587,6 +1839,23 @@ class _AssociateCameraDialogState
             child: const Text('Annuler'),
           ),
         ];
+      case _AssociationStep.adminPassword:
+        return [
+          TextButton(
+            onPressed: _cancelFlow,
+            child: const Text('Annuler'),
+          ),
+          FilledButton(
+            onPressed: _step3Busy ? null : _validateStep3AdminPassword,
+            child: _step3Busy
+                ? const SizedBox(
+                    width: 16,
+                    height: 16,
+                    child: CircularProgressIndicator(strokeWidth: 2),
+                  )
+                : const Text('Valider'),
+          ),
+        ];
       case _AssociationStep.connectionMode:
         return [
           TextButton(
@@ -1594,7 +1863,7 @@ class _AssociateCameraDialogState
             child: const Text('Annuler'),
           ),
           FilledButton(
-            onPressed: _isStep3ModeValid ? _validateStep3Mode : null,
+            onPressed: _isStep4ModeValid ? _validateStep4Mode : null,
             child: const Text('Valider'),
           ),
         ];
@@ -1605,7 +1874,7 @@ class _AssociateCameraDialogState
             child: const Text('Annuler'),
           ),
           FilledButton(
-            onPressed: _validateStep4Nat,
+            onPressed: _validateStep5Nat,
             child: const Text('Valider'),
           ),
         ];
@@ -1624,7 +1893,7 @@ class _AssociateCameraDialogState
               onPressed: () => Navigator.of(context).pop(
                 CameraAssociationResult(
                   serverId: _validatedId,
-                  adminPassword: _adminPasswordCtrl.text,
+                  adminPassword: _validatedAdminPassword,
                   connectionMode: _finalMode,
                   directBaseUrl: _finalDirectBaseUrl,
                   localCameraIp: _validatedLocalCameraIp,
@@ -1668,7 +1937,8 @@ class _AssociateCameraDialogState
           _AssociationStep.enterId => _buildStep1Id(context),
           _AssociationStep.checkCameraConnection =>
             _buildStep2Connection(context),
-          _AssociationStep.connectionMode => _buildStep3Mode(context),
+          _AssociationStep.adminPassword => _buildStep3AdminPassword(context),
+          _AssociationStep.connectionMode => _buildStep4Mode(context),
           _AssociationStep.natPortForwarding => _buildStep4Nat(context),
           _AssociationStep.declareId => _buildStep5Declaration(context),
         },

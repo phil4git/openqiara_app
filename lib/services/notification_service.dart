@@ -88,12 +88,17 @@ class NotificationService {
 
   static const _monitorChannel = MethodChannel('openqiara/monitor_service');
 
-  static const _alarmAlertChannelId = 'openqiara_alarm_alert';
+  static const _legacyAlarmAlertChannelId = 'openqiara_alarm_alert';
+  static const alarmAlertChannelId = 'openqiara_alarm_alert_v2';
   static const _alarmAlertChannelName = 'Alertes alarme';
   static const _alarmAlertChannelDesc =
       'Notifications urgentes lors du déclenchement de l\'alarme OpenQiara';
+  static const androidAlarmSoundResource = 'alarm_trigger';
+  static const int androidFlagInsistent = 4; // Notification.FLAG_INSISTENT
+  static const iosAlarmSoundFile = 'alarm_trigger.wav';
+  static const linuxAlarmSoundAsset = 'assets/sounds/alarm_trigger.mp3';
 
-  static const _alarmModeChannelId = 'openqiara_alarm_mode';
+  static const alarmModeChannelId = 'openqiara_alarm_mode';
   static const _alarmModeChannelName = 'Changements de mode alarme';
   static const _alarmModeChannelDesc =
       'Notifications lors de l\'armement ou du désarmement de l\'alarme';
@@ -118,6 +123,27 @@ class NotificationService {
         linux: LinuxInitializationSettings(defaultActionName: 'Ouvrir'),
       );
       await _plugin.initialize(settings: settings);
+      if (Platform.isAndroid) {
+        final androidPlugin = _plugin.resolvePlatformSpecificImplementation<
+            AndroidFlutterLocalNotificationsPlugin>();
+        // Supprime l'ancien canal (son par défaut) et crée le canal v2 avec son d'alarme dédié
+        await androidPlugin
+            ?.deleteNotificationChannel(channelId: _legacyAlarmAlertChannelId);
+        await androidPlugin?.createNotificationChannel(
+          const AndroidNotificationChannel(
+            alarmAlertChannelId,
+            _alarmAlertChannelName,
+            description: _alarmAlertChannelDesc,
+            importance: Importance.max,
+            playSound: true,
+            sound: RawResourceAndroidNotificationSound(
+              androidAlarmSoundResource,
+            ),
+            audioAttributesUsage: AudioAttributesUsage.alarm,
+            enableVibration: true,
+          ),
+        );
+      }
       _initialized = true;
     } catch (_) {
       // Ignore en environnement de test ou plateforme sans backend notification
@@ -147,24 +173,31 @@ class NotificationService {
     }
   }
 
-  Future<void> showAlarmNotification(AlarmNotificationPayload payload) async {
-    if (kIsWeb) return;
-    await initialize();
-    if (!_initialized) return;
-
+  /// Construit les paramètres de notification (canal dédié + son personnalisé
+  /// d'alarme en cas de déclenchement `isUrgent == true`).
+  @visibleForTesting
+  static NotificationDetails buildNotificationDetails(
+    AlarmNotificationPayload payload,
+  ) {
     final androidDetails = payload.isUrgent
-        ? const AndroidNotificationDetails(
-            _alarmAlertChannelId,
+        ? AndroidNotificationDetails(
+            alarmAlertChannelId,
             _alarmAlertChannelName,
             channelDescription: _alarmAlertChannelDesc,
             importance: Importance.max,
             priority: Priority.max,
             category: AndroidNotificationCategory.alarm,
             playSound: true,
+            sound: const RawResourceAndroidNotificationSound(
+              androidAlarmSoundResource,
+            ),
+            audioAttributesUsage: AudioAttributesUsage.alarm,
             enableVibration: true,
+            autoCancel: true,
+            additionalFlags: Int32List.fromList(<int>[androidFlagInsistent]),
           )
         : const AndroidNotificationDetails(
-            _alarmModeChannelId,
+            alarmModeChannelId,
             _alarmModeChannelName,
             channelDescription: _alarmModeChannelDesc,
             importance: Importance.defaultImportance,
@@ -174,22 +207,34 @@ class NotificationService {
     final iosDetails = DarwinNotificationDetails(
       presentAlert: true,
       presentSound: true,
+      sound: payload.isUrgent ? iosAlarmSoundFile : null,
       interruptionLevel: payload.isUrgent
           ? InterruptionLevel.timeSensitive
           : InterruptionLevel.active,
     );
 
-    final linuxDetails = LinuxNotificationDetails(
-      urgency: payload.isUrgent
-          ? LinuxNotificationUrgency.critical
-          : LinuxNotificationUrgency.normal,
-    );
+    final linuxDetails = payload.isUrgent
+        ? LinuxNotificationDetails(
+            urgency: LinuxNotificationUrgency.critical,
+            sound: AssetsLinuxSound(linuxAlarmSoundAsset),
+          )
+        : const LinuxNotificationDetails(
+            urgency: LinuxNotificationUrgency.normal,
+          );
 
-    final details = NotificationDetails(
+    return NotificationDetails(
       android: androidDetails,
       iOS: iosDetails,
       linux: linuxDetails,
     );
+  }
+
+  Future<void> showAlarmNotification(AlarmNotificationPayload payload) async {
+    if (kIsWeb) return;
+    await initialize();
+    if (!_initialized) return;
+
+    final details = buildNotificationDetails(payload);
 
     try {
       await _plugin.show(

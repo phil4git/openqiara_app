@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:io';
 import 'dart:typed_data';
 import 'package:dio/dio.dart';
+import 'package:flutter_local_notifications/flutter_local_notifications.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -434,6 +435,7 @@ void main() {
     final storage = _FakeSettingsStorage();
     final fakeResolver = _FakeIpResolverClient();
     final probedUrls = <String>[];
+    final configuredPasswords = <({String baseUrl, String password})>[];
 
     await tester.pumpWidget(
       ProviderScope(
@@ -458,10 +460,16 @@ void main() {
                   version: '1.0.0',
                 ),
                 cameraIp: '192.168.1.50',
+                authState: CameraAuthProbeState.noPasswordRequired,
               );
             }
             throw Exception('Hôte inattendu: $baseUrl');
           }),
+          localCameraSetAdminPasswordProvider.overrideWithValue(
+            (String baseUrl, String newPassword) async {
+              configuredPasswords.add((baseUrl: baseUrl, password: newPassword));
+            },
+          ),
         ],
         child: const MaterialApp(home: Scaffold(body: SettingsForm())),
       ),
@@ -477,10 +485,10 @@ void main() {
       lessThan(tester.getCenter(associateBtn).dy),
     );
 
-    // Ouvre le parcours d'association (Étape 1/5 : Identifiant de la caméra)
+    // Ouvre le parcours d'association (Étape 1/6 : Identifiant de la caméra)
     await tester.tap(associateBtn);
     await tester.pumpAndSettle();
-    expect(find.text('Étape 1/5 — Identifiant de la caméra'), findsOneWidget);
+    expect(find.text('Étape 1/6 — Identifiant de la caméra'), findsOneWidget);
 
     FilledButton validerButton() => tester.widget<FilledButton>(
           find.widgetWithText(FilledButton, 'Valider'),
@@ -512,10 +520,10 @@ void main() {
     await tester.pump();
     expect(validerButton().onPressed, isNotNull);
 
-    // Étape 2/5 : Connexion à la caméra
+    // Étape 2/6 : Connexion à la caméra (sans saisie du mot de passe)
     await tester.tap(find.text('Valider'));
     await tester.pumpAndSettle();
-    expect(find.text('Étape 2/5 — Connexion à la caméra'), findsOneWidget);
+    expect(find.text('Étape 2/6 — Connexion à la caméra'), findsOneWidget);
     expect(find.textContaining('même réseau Wi-Fi'), findsOneWidget);
     expect(
       find.textContaining(
@@ -524,20 +532,15 @@ void main() {
       findsOneWidget,
     );
 
-    final passFieldStep2 = find.widgetWithText(
-      TextFormField,
-      'Mot de passe admin (optionnel)',
+    expect(
+      find.widgetWithText(TextFormField, 'Mot de passe admin (optionnel)'),
+      findsNothing,
     );
     final ipField = find.widgetWithText(
       TextFormField,
       'IP locale de la caméra (optionnel)',
     );
-    expect(passFieldStep2, findsOneWidget);
     expect(ipField, findsOneWidget);
-    expect(
-      tester.getCenter(passFieldStep2).dy,
-      lessThan(tester.getCenter(ipField).dy),
-    );
 
     // IP vide -> essaie http://openqiara.local
     await tester.tap(find.text('Connexion Caméra'));
@@ -550,16 +553,47 @@ void main() {
       findsOneWidget,
     );
 
-    // IP saisie -> essaie http://192.168.1.50
+    // IP saisie -> essaie http://192.168.1.50 (caméra sans mot de passe -> Étape 3/6 création mot de passe)
     await tester.enterText(ipField, '192.168.1.50');
     await tester.ensureVisible(find.text('Connexion Caméra'));
     await tester.pumpAndSettle();
     await tester.tap(find.text('Connexion Caméra'));
     await tester.pumpAndSettle();
 
-    // Étape 3/5 : Mode de connexion à 4 options
     expect(probedUrls, ['http://openqiara.local', 'http://192.168.1.50']);
-    expect(find.text('Étape 3/5 — Mode de connexion'), findsOneWidget);
+    expect(find.text('Étape 3/6 — Mot de passe admin'), findsOneWidget);
+    expect(find.text('Nouveau mot de passe de la caméra'), findsOneWidget);
+    final newPassField = find.widgetWithText(
+      TextFormField,
+      'Mot de passe admin',
+    );
+    final confirmPassField = find.widgetWithText(
+      TextFormField,
+      'Confirmation du mot de passe',
+    );
+    expect(newPassField, findsOneWidget);
+    expect(confirmPassField, findsOneWidget);
+    expect(find.text('Annuler'), findsOneWidget);
+
+    // Validation mot de passe obligatoire >= 8 caractères + confirmation
+    await tester.enterText(newPassField, 'court');
+    await tester.enterText(confirmPassField, 'autre');
+    await tester.tap(find.text('Valider'));
+    await tester.pump();
+    expect(find.text('Minimum 8 caractères requis.'), findsOneWidget);
+    expect(find.text('Les mots de passe ne correspondent pas.'), findsOneWidget);
+
+    await tester.enterText(newPassField, 'NouveauMdp2026');
+    await tester.enterText(confirmPassField, 'NouveauMdp2026');
+    await tester.tap(find.text('Valider'));
+    await tester.pumpAndSettle();
+
+    expect(configuredPasswords, [
+      (baseUrl: 'http://192.168.1.50', password: 'NouveauMdp2026'),
+    ]);
+
+    // Étape 4/6 : Mode de connexion à 4 options
+    expect(find.text('Étape 4/6 — Mode de connexion'), findsOneWidget);
     expect(
       find.text('Réseau local uniquement (sans accès depuis Internet)'),
       findsOneWidget,
@@ -579,11 +613,11 @@ void main() {
     );
     expect(validerButton().onPressed, isNotNull);
 
-    // Étape 4/5 : Redirection de port (NAT) avec l'IP locale validée
+    // Étape 5/6 : Redirection de port (NAT) avec l'IP locale validée
     await tester.tap(find.text('Valider'));
     await tester.pumpAndSettle();
     expect(
-      find.text('Étape 4/5 — Redirection de port (NAT)'),
+      find.text('Étape 5/6 — Redirection de port (NAT)'),
       findsOneWidget,
     );
     expect(find.textContaining('- Nom : openqiara'), findsOneWidget);
@@ -594,7 +628,7 @@ void main() {
     expect(find.text('Annuler'), findsOneWidget);
     expect(find.text('Valider'), findsOneWidget);
 
-    // Étape 5/5 : Déclaration ID-IP-OQ réussie
+    // Étape 6/6 : Déclaration ID-IP-OQ réussie
     await tester.tap(find.text('Valider'));
     await tester.pumpAndSettle();
     expect(
@@ -611,6 +645,7 @@ void main() {
 
     final saved = await storage.load();
     expect(saved.serverId, '0123-4567-89ab-cdef-0123-4567-89ab-cdef');
+    expect(saved.adminPassword, 'NouveauMdp2026');
     expect(saved.connectionMode, CameraConnectionMode.dynamicIdIpOq);
     expect(saved.directBaseUrl, isEmpty);
     expect(saved.localCameraIp, '192.168.1.50');
@@ -623,12 +658,15 @@ void main() {
     expect(displayedText.textAlign, TextAlign.center);
   });
 
-  testWidgets('Parcours d\'association : NON (réseau local) avec saisie optionnelle du mot de passe admin utilise http://<IP LOCALE> port 80', (
+  testWidgets('Parcours d\'association : mot de passe admin déjà paramétré (test connu refusé puis saisie et validation à l\'étape 3)', (
     WidgetTester tester,
   ) async {
     final storage = _FakeSettingsStorage();
+    await storage.save(
+      const AppSettings.empty().copyWith(adminPassword: 'AncienMdp123'),
+    );
     final fakeResolver = _FakeIpResolverClient();
-    String? probedAdminPassword;
+    final probedPasswords = <String>[];
 
     await tester.pumpWidget(
       ProviderScope(
@@ -640,15 +678,22 @@ void main() {
             String baseUrl, {
             String adminPassword = '',
           }) async {
-            probedAdminPassword = adminPassword;
+            probedPasswords.add(adminPassword);
+            if (adminPassword == 'AdminPass2026') {
+              return const LocalCameraProbeResult(
+                status: ServerStatus(
+                  uptime: 42,
+                  mqttConnected: false,
+                  sensorCount: 1,
+                  version: '1.0.0',
+                ),
+                cameraIp: '192.168.1.62',
+                authState: CameraAuthProbeState.authenticated,
+              );
+            }
             return const LocalCameraProbeResult(
-              status: ServerStatus(
-                uptime: 42,
-                mqttConnected: false,
-                sensorCount: 1,
-                version: '1.0.0',
-              ),
               cameraIp: '192.168.1.62',
+              authState: CameraAuthProbeState.passwordRequired,
             );
           }),
         ],
@@ -660,7 +705,7 @@ void main() {
     await tester.tap(find.text('Associer la caméra OpenQiara'));
     await tester.pumpAndSettle();
 
-    // Étape 1/4 : ID caméra
+    // Étape 1/6 : ID caméra
     final idField = find.descendant(
       of: find.byType(AlertDialog),
       matching: find.byType(TextFormField),
@@ -670,27 +715,42 @@ void main() {
     await tester.tap(find.text('Valider'));
     await tester.pumpAndSettle();
 
-    // Étape 2/4 : Connexion Caméra + saisie directe du mot de passe admin dans la popup
-    expect(find.text('Saisie du mot de passe admin'), findsNothing);
-    final passField = find.widgetWithText(
-      TextFormField,
-      'Mot de passe admin (optionnel)',
-    );
-    final connectBtn = find.text('Connexion Caméra');
-    expect(passField, findsOneWidget);
-    expect(connectBtn, findsOneWidget);
+    // Étape 2/6 : teste avec le mot de passe connu ('AncienMdp123'), refusé -> passe à l'étape 3/6
     expect(
-      tester.getCenter(passField).dy,
-      lessThan(tester.getCenter(connectBtn).dy),
+      find.widgetWithText(TextFormField, 'Mot de passe admin (optionnel)'),
+      findsNothing,
     );
-
-    await tester.enterText(passField, 'AdminPass2026');
-    await tester.pump();
-
-    await tester.tap(connectBtn);
+    await tester.tap(find.text('Connexion Caméra'));
     await tester.pumpAndSettle();
 
-    // Étape 3/4 : Mode de connexion -> Réseau local uniquement
+    expect(probedPasswords, ['AncienMdp123']);
+    expect(find.text('Étape 3/6 — Mot de passe admin'), findsOneWidget);
+    expect(find.text('Saisir le mot de passe admin'), findsOneWidget);
+    expect(find.text('Confirmation du mot de passe'), findsNothing);
+    expect(find.text('Annuler'), findsOneWidget);
+
+    final passField = find.widgetWithText(TextFormField, 'Mot de passe admin');
+    expect(passField, findsOneWidget);
+
+    // Mot de passe refusé -> redemande le mot de passe
+    await tester.enterText(passField, 'MauvaisMdp');
+    await tester.tap(find.text('Valider'));
+    await tester.pumpAndSettle();
+    expect(find.text('Étape 3/6 — Mot de passe admin'), findsOneWidget);
+    expect(
+      find.text('Mot de passe admin refusé par la caméra. Veuillez réessayer.'),
+      findsOneWidget,
+    );
+
+    // Bon mot de passe -> accepté -> passe à l'étape 4/6 Mode de connexion
+    await tester.enterText(passField, 'AdminPass2026');
+    await tester.tap(find.text('Valider'));
+    await tester.pumpAndSettle();
+
+    expect(probedPasswords, ['AncienMdp123', 'MauvaisMdp', 'AdminPass2026']);
+    expect(find.text('Étape 4/6 — Mode de connexion'), findsOneWidget);
+
+    // Étape 4/6 : Mode de connexion -> Réseau local uniquement
     await tester.tap(
       find.text('Réseau local uniquement (sans accès depuis Internet)'),
     );
@@ -702,7 +762,6 @@ void main() {
     await tester.tap(find.text('Valider'));
     await tester.pumpAndSettle();
 
-    expect(probedAdminPassword, 'AdminPass2026');
     expect(fakeResolver.associatedIds, isEmpty);
     expect(
       find.text('Association à la caméra OpenQiara terminée'),
@@ -726,6 +785,9 @@ void main() {
     WidgetTester tester,
   ) async {
     final storage = _FakeSettingsStorage();
+    await storage.save(
+      const AppSettings.empty().copyWith(adminPassword: 'KnownValidPass'),
+    );
     final fakeResolver = _FakeIpResolverClient();
 
     await tester.pumpWidget(
@@ -746,6 +808,7 @@ void main() {
                 version: '1.0.0',
               ),
               cameraIp: '192.168.1.62',
+              authState: CameraAuthProbeState.authenticated,
             );
           }),
         ],
@@ -754,7 +817,7 @@ void main() {
     );
     await tester.pumpAndSettle();
 
-    // Option IP publique fixe
+    // Option IP publique fixe (mot de passe déjà connu et accepté -> saute l'étape 3)
     await tester.tap(find.text('Associer la caméra OpenQiara'));
     await tester.pumpAndSettle();
     await tester.enterText(
@@ -771,6 +834,7 @@ void main() {
     await tester.tap(find.text('Connexion Caméra'));
     await tester.pumpAndSettle();
 
+    expect(find.text('Étape 4/6 — Mode de connexion'), findsOneWidget);
     await tester.tap(find.text('Je possède une IP publique fixe'));
     await tester.pumpAndSettle();
     await tester.enterText(
@@ -781,9 +845,9 @@ void main() {
     await tester.tap(find.text('Valider'));
     await tester.pumpAndSettle();
 
-    // Étape 4/5 : Redirection de port (NAT)
+    // Étape 5/6 : Redirection de port (NAT)
     expect(
-      find.text('Étape 4/5 — Redirection de port (NAT)'),
+      find.text('Étape 5/6 — Redirection de port (NAT)'),
       findsOneWidget,
     );
     expect(find.textContaining('- Équipement : 192.168.1.62'), findsOneWidget);
@@ -801,6 +865,7 @@ void main() {
     expect(saved.connectionMode, CameraConnectionMode.fixedPublicIp);
     expect(saved.directBaseUrl, 'http://203.0.113.42:8353');
     expect(saved.localCameraIp, '192.168.1.62');
+    expect(saved.adminPassword, 'KnownValidPass');
     expect(fakeResolver.associatedIds, isEmpty);
 
     // Option Nom de domaine : vérifie que l'IP locale connue est pré-renseignée à l'étape 2
@@ -835,9 +900,9 @@ void main() {
     await tester.tap(find.text('Valider'));
     await tester.pumpAndSettle();
 
-    // Étape 4/5 : Redirection de port (NAT)
+    // Étape 5/6 : Redirection de port (NAT)
     expect(
-      find.text('Étape 4/5 — Redirection de port (NAT)'),
+      find.text('Étape 5/6 — Redirection de port (NAT)'),
       findsOneWidget,
     );
     await tester.tap(find.text('Valider'));
@@ -856,7 +921,7 @@ void main() {
     expect(fakeResolver.associatedIds, isEmpty);
   });
 
-  testWidgets('Parcours d\'association (Option 3) annule sans enregistrer si l\'étape 4 échoue', (
+  testWidgets('Parcours d\'association (Option 3) annule sans enregistrer si l\'étape 6 échoue', (
     WidgetTester tester,
   ) async {
     final storage = _FakeSettingsStorage();
@@ -881,6 +946,7 @@ void main() {
                 version: '1.0.0',
               ),
               cameraIp: '192.168.1.62',
+              authState: CameraAuthProbeState.authenticated,
             );
           }),
         ],
@@ -913,9 +979,9 @@ void main() {
     await tester.tap(find.text('Valider'));
     await tester.pumpAndSettle();
 
-    // Étape 4/5 : Redirection de port (NAT) -> Valider vers étape 5/5
+    // Étape 5/6 : Redirection de port (NAT) -> Valider vers étape 6/6
     expect(
-      find.text('Étape 4/5 — Redirection de port (NAT)'),
+      find.text('Étape 5/6 — Redirection de port (NAT)'),
       findsOneWidget,
     );
     await tester.tap(find.text('Valider'));
@@ -934,6 +1000,69 @@ void main() {
     final savedAfterCancel = await storage.load();
     expect(savedAfterCancel.serverId, isEmpty);
     expect(savedAfterCancel.localCameraIp, '192.168.1.62');
+  });
+
+  test('localCameraProbeProvider distingue caméra ouverte, protégée (401) et authentifiée', () async {
+    await HttpOverrides.runWithHttpOverrides(() async {
+      var passwordSet = false;
+      const expectedAuth = 'Basic YWRtaW46U2VjcmV0MjAyNg=='; // admin:Secret2026
+
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(() => server.close(force: true));
+
+      server.listen((req) {
+        if (passwordSet && req.headers.value('authorization') != expectedAuth) {
+          req.response.statusCode = 401;
+          req.response.headers.contentType = ContentType.json;
+          req.response.write('{"error":"unauthorized"}');
+          req.response.close();
+          return;
+        }
+        req.response.statusCode = 200;
+        req.response.headers.contentType = ContentType.json;
+        if (req.uri.path == '/api/v1/config/admin') {
+          req.response.write('{"password_set":$passwordSet}');
+        } else {
+          req.response.write(
+            '{"uptime":10,"mqtt_connected":false,"sensor_count":0,"version":"1.0"}',
+          );
+        }
+        req.response.close();
+      });
+
+      final container = ProviderContainer();
+      addTearDown(container.dispose);
+      final probe = container.read(localCameraProbeProvider);
+      final url = 'http://127.0.0.1:${server.port}';
+
+      // 1. Caméra ouverte sans mot de passe
+      final openNoPass = await probe(url);
+      expect(openNoPass.authState, CameraAuthProbeState.noPasswordRequired);
+      expect(openNoPass.cameraIp, '127.0.0.1');
+
+      // 2. Caméra ouverte alors que l'app envoie un ancien mot de passe
+      final openWithOldPass = await probe(url, adminPassword: 'AncienMdp');
+      expect(
+        openWithOldPass.authState,
+        CameraAuthProbeState.noPasswordRequired,
+      );
+
+      // 3. Mot de passe activé côté caméra -> 401 si absent ou erroné (mais URL joignable)
+      passwordSet = true;
+      final protectedNoPass = await probe(url);
+      expect(protectedNoPass.authState, CameraAuthProbeState.passwordRequired);
+      expect(protectedNoPass.cameraIp, '127.0.0.1');
+
+      final protectedWrongPass = await probe(url, adminPassword: 'Mauvais');
+      expect(
+        protectedWrongPass.authState,
+        CameraAuthProbeState.passwordRequired,
+      );
+
+      // 4. Mot de passe valide -> authentifié
+      final protectedGoodPass = await probe(url, adminPassword: 'Secret2026');
+      expect(protectedGoodPass.authState, CameraAuthProbeState.authenticated);
+    }, _PassthroughHttpOverrides());
   });
 
   test('ServerIdTextInputFormatter insère et efface automatiquement les tirets', () {
@@ -1474,6 +1603,74 @@ void main() {
       );
       expect(disarmed!.isUrgent, isFalse);
       expect(disarmed.title, 'Alarme désarmée');
+    });
+
+    test('associe le fichier son personnalisé uniquement au déclenchement d\'alarme', () {
+      final urgentDetails = NotificationService.buildNotificationDetails(
+        const AlarmNotificationPayload(
+          title: 'Alarme déclenchée !',
+          body: 'Déclenchée par : Porte d\'entrée',
+          isUrgent: true,
+        ),
+      );
+      expect(
+        urgentDetails.android?.channelId,
+        NotificationService.alarmAlertChannelId,
+      );
+      expect(
+        urgentDetails.android?.sound,
+        isA<RawResourceAndroidNotificationSound>().having(
+          (s) => s.sound,
+          'sound',
+          NotificationService.androidAlarmSoundResource,
+        ),
+      );
+      expect(
+        urgentDetails.android?.audioAttributesUsage,
+        AudioAttributesUsage.alarm,
+      );
+      expect(
+        urgentDetails.android?.additionalFlags,
+        contains(NotificationService.androidFlagInsistent),
+      );
+      expect(urgentDetails.iOS?.sound, NotificationService.iosAlarmSoundFile);
+      expect(
+        urgentDetails.linux?.sound,
+        isA<AssetsLinuxSound>().having(
+          (s) => s.relativePath,
+          'relativePath',
+          NotificationService.linuxAlarmSoundAsset,
+        ),
+      );
+
+      final modeDetails = NotificationService.buildNotificationDetails(
+        const AlarmNotificationPayload(
+          title: 'Alarme armée · total',
+          body: 'L\'alarme est passée en mode total.',
+          isUrgent: false,
+        ),
+      );
+      expect(
+        modeDetails.android?.channelId,
+        NotificationService.alarmModeChannelId,
+      );
+      expect(modeDetails.android?.sound, isNull);
+      expect(modeDetails.android?.additionalFlags, isNull);
+      expect(modeDetails.iOS?.sound, isNull);
+      expect(modeDetails.linux?.sound, isNull);
+
+      expect(
+        File('android/app/src/main/res/raw/alarm_trigger.mp3').existsSync(),
+        isTrue,
+      );
+      expect(
+        File('assets/sounds/alarm_trigger.mp3').existsSync(),
+        isTrue,
+      );
+      expect(
+        File('ios/Runner/alarm_trigger.wav').existsSync(),
+        isTrue,
+      );
     });
   });
 
