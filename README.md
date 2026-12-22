@@ -28,7 +28,7 @@ L'application est en phase de développement. Il reste des fonctions importantes
 - simplification du paramétrage du réseau
 - Portage sur IOS
 
-⚠️ **Important** : l'utilisation de l'application mobile depuis Internet, c'est à dire depuis l'extérieur du réseau local (LAN), en connexion 4G/5G sur le téléphone par exemple, implique d'exposer sur Internet les interfaces de la caméra openqiara (API, HLS, portail web). A date, l'interface est en HTTP, le flux HLS est non protégé par une procédure d'authentification : ceci représente un **risque de sécurité important**, que vous acceptez de fait en utilisant la présente application. Consulter : https://github.com/Caligone/openqiara/blob/master/SECURITY.md
+⚠️ **Important** : l'utilisation de l'application mobile en dehors du réseau local (en 4G/5G, par exemple) nécessite d'exposer les interfaces de la caméra openqiara (API, HLS, portail web) sur Internet. Bien que l'application impose la définition d'un mot de passe à la première connexion, les communications s'effectuent en HTTP : vos identifiants transitent donc en clair et peuvent être interceptés. En utilisant cette application, vous reconnaissez et acceptez ce **risque de sécurité**. Pour en savoir plus, consultez https://github.com/Caligone/openqiara/blob/master/SECURITY.md
 
 ## Ecrans
 
