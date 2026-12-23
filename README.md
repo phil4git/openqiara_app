@@ -30,6 +30,10 @@ L'application est en phase de développement. Il reste des fonctions importantes
 
 ⚠️ **Important** : l'utilisation de l'application mobile en dehors du réseau local (en 4G/5G, par exemple) nécessite d'exposer les interfaces de la caméra openqiara (API, HLS, portail web) sur Internet. Bien que l'application impose la définition d'un mot de passe à la première connexion, les communications s'effectuent en HTTP : vos identifiants transitent donc en clair et peuvent être interceptés. En utilisant cette application, vous reconnaissez et acceptez ce **risque de sécurité**. Pour en savoir plus, consultez https://github.com/Caligone/openqiara/blob/master/SECURITY.md
 
+## Application mobile
+[Télécharger la dernière version (pré-release)](https://github.com/phil4git/openqiara_appmobile/releases/download/v0.05/openqiara_app_v0.05_alpha.apk)
+
+
 ## Ecrans
 
 <img width="270" height="585" alt="Screenshot_20261221_115957" src="https://github.com/user-attachments/assets/3fb075dc-2963-4413-a14b-716ed3d4bafc" />
