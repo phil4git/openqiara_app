@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import '../models/app_settings.dart';
 
@@ -8,6 +9,8 @@ class SettingsStorage {
   static const _keyConnectionMode = 'openqiara_connection_mode';
   static const _keyDirectBaseUrl = 'openqiara_direct_base_url';
   static const _keyLocalCameraIp = 'openqiara_local_camera_ip';
+  static const _keyAutoUpdate = 'openqiara_auto_update';
+  static const _keySecondaryCameras = 'openqiara_secondary_cameras';
 
   final FlutterSecureStorage _storage;
 
@@ -25,7 +28,17 @@ class SettingsStorage {
       _storage.read(key: _keyConnectionMode),
       _storage.read(key: _keyDirectBaseUrl),
       _storage.read(key: _keyLocalCameraIp),
+      _storage.read(key: _keySecondaryCameras),
+      _storage.read(key: _keyAutoUpdate),
     ]);
+
+    final secondaryCameras = _decodeSecondaryCameras(values[6]);
+    final rawAutoUpdate = values[7];
+    final autoUpdate = rawAutoUpdate == 'true'
+        ? true
+        : rawAutoUpdate == 'false'
+            ? false
+            : null;
 
     return AppSettings(
       serverId: values[0] ?? '',
@@ -34,10 +47,33 @@ class SettingsStorage {
       connectionMode: CameraConnectionMode.fromStorage(values[3]),
       directBaseUrl: values[4] ?? '',
       localCameraIp: values[5] ?? '',
+      autoUpdate: autoUpdate,
+      secondaryCameras: secondaryCameras,
     );
   }
 
+  List<SecondaryCameraConfig> _decodeSecondaryCameras(String? raw) {
+    if (raw == null || raw.trim().isEmpty) return const [];
+    try {
+      final decoded = jsonDecode(raw);
+      if (decoded is! List) return const [];
+      return decoded
+          .whereType<Map>()
+          .map(
+            (item) => SecondaryCameraConfig.fromJson(
+              Map<String, dynamic>.from(item),
+            ),
+          )
+          .toList();
+    } catch (_) {
+      return const [];
+    }
+  }
+
   Future<void> save(AppSettings settings) async {
+    final encodedSecondary = jsonEncode(
+      settings.secondaryCameras.map((c) => c.toJson()).toList(),
+    );
     await Future.wait([
       _storage.write(
         key: _keyServerId,
@@ -60,6 +96,15 @@ class SettingsStorage {
         key: _keyLocalCameraIp,
         value: settings.knownLocalCameraIp,
       ),
+      _storage.write(
+        key: _keySecondaryCameras,
+        value: encodedSecondary,
+      ),
+      if (settings.autoUpdate != null)
+        _storage.write(
+          key: _keyAutoUpdate,
+          value: settings.autoUpdate! ? 'true' : 'false',
+        ),
     ]);
   }
 

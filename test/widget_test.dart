@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 import 'package:dio/dio.dart';
@@ -6,6 +7,7 @@ import 'package:flutter_local_notifications/flutter_local_notifications.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:media_kit/media_kit.dart';
 import 'package:openqiara_app/models/app_settings.dart';
 import 'package:openqiara_app/models/openqiara_models.dart';
 import 'package:openqiara_app/providers/app_providers.dart';
@@ -13,9 +15,13 @@ import 'package:openqiara_app/services/ip_resolver_client.dart';
 import 'package:openqiara_app/services/notification_service.dart';
 import 'package:openqiara_app/services/openqiara_client.dart';
 import 'package:openqiara_app/services/settings_storage.dart';
+import 'package:openqiara_app/ui/dashboard_screen.dart';
 import 'package:openqiara_app/ui/settings_screen.dart';
 import 'package:openqiara_app/ui/widgets/alarm_card.dart';
 import 'package:openqiara_app/ui/widgets/camera_sensor_card.dart';
+import 'package:openqiara_app/ui/widgets/camera_startup_countdown.dart';
+import 'package:openqiara_app/ui/widgets/camera_tile_card.dart';
+import 'package:openqiara_app/ui/widgets/secondary_camera_card.dart';
 import 'package:openqiara_app/ui/widgets/sensor_card.dart';
 
 class _FakeSettingsStorage extends SettingsStorage {
@@ -87,9 +93,10 @@ class _FakeOpenQiaraNotifier extends OpenQiaraNotifier {
   }
 
   @override
-  Future<void> setAutoUpdate(bool enabled) async {
+  Future<int> setAutoUpdate(bool enabled) async {
     lastAutoUpdate = enabled;
     state = state.copyWith(autoUpdateEnabled: enabled);
+    return 0;
   }
 
   @override
@@ -112,8 +119,9 @@ class _FakeOpenQiaraNotifier extends OpenQiaraNotifier {
   }
 
   @override
-  Future<void> changeAdminPassword(String newPassword) async {
+  Future<int> changeAdminPassword(String newPassword) async {
     lastNewPassword = newPassword;
+    return 0;
   }
 
   @override
@@ -171,17 +179,19 @@ class _FakeOpenQiaraNotifier extends OpenQiaraNotifier {
 }
 
 class _FakeIpResolverClient extends IpResolverClient {
-  final List<String> associatedIds = [];
-  Object? associateError;
+  String publicIp = '203.0.113.42';
+  int publicIpFetchCount = 0;
+  Object? publicIpError;
 
   @override
-  Future<String> associateServerId(String serverId) async {
-    final normalized = IpResolverClient.normalizeServerId(serverId);
-    associatedIds.add(normalized);
-    if (associateError != null) {
-      throw associateError!;
+  Future<String> fetchPublicIpv4({
+    List<String> endpoints = IpResolverClient.publicIpEndpoints,
+  }) async {
+    publicIpFetchCount++;
+    if (publicIpError != null) {
+      throw publicIpError!;
     }
-    return '203.0.113.42';
+    return publicIp;
   }
 }
 
@@ -201,13 +211,20 @@ void main() {
       const settings = AppSettings(
         serverId: upperId,
         adminPassword: '',
+        directBaseUrl: 'http://198.51.100.25:8353',
       );
       expect(settings.isConfigured, isTrue);
       expect(settings.normalizedServerId, lowerId);
       expect(IpResolverClient.normalizeServerId(compactId), lowerId);
 
-      expect(IpResolverClient.directoryBaseUrl, 'https://15.236.93.108:6328');
-      expect(IpResolverClient.rootCertAssetPath, 'assets/certs/root.crt');
+      expect(
+        IpResolverClient.publicIpEndpoints,
+        const [
+          'https://checkip.amazonaws.com',
+          'https://ipv4.icanhazip.com',
+          'https://api.ipify.org',
+        ],
+      );
 
       final ipv4Base = IpResolverClient.buildOpenQiaraBaseUrl('198.51.100.25');
       expect(ipv4Base, 'http://198.51.100.25:8353');
@@ -425,6 +442,17 @@ void main() {
           connectionMode: CameraConnectionMode.dynamicIdIpOq,
         ),
       ),
+      isTrue,
+    );
+    expect(
+      shouldLaunchAssociationOnStartup(
+        const AppSettings(
+          serverId: '0123-4567-89ab-cdef-0123-4567-89ab-cdef',
+          adminPassword: '',
+          connectionMode: CameraConnectionMode.dynamicIdIpOq,
+          directBaseUrl: 'http://203.0.113.42:8353',
+        ),
+      ),
       isFalse,
     );
   });
@@ -465,11 +493,13 @@ void main() {
             }
             throw Exception('Hôte inattendu: $baseUrl');
           }),
-          localCameraSetAdminPasswordProvider.overrideWithValue(
-            (String baseUrl, String newPassword) async {
-              configuredPasswords.add((baseUrl: baseUrl, password: newPassword));
-            },
-          ),
+          localCameraSetAdminPasswordProvider.overrideWithValue((
+            String baseUrl,
+            String newPassword, {
+            String currentPassword = '',
+          }) async {
+            configuredPasswords.add((baseUrl: baseUrl, password: newPassword));
+          }),
         ],
         child: const MaterialApp(home: Scaffold(body: SettingsForm())),
       ),
@@ -488,6 +518,13 @@ void main() {
     // Ouvre le parcours d'association (Étape 1/6 : Identifiant de la caméra)
     await tester.tap(associateBtn);
     await tester.pumpAndSettle();
+    expect(
+      find.descendant(
+        of: find.byType(AlertDialog),
+        matching: find.text('Associer la caméra OpenQiara'),
+      ),
+      findsOneWidget,
+    );
     expect(find.text('Étape 1/6 — Identifiant de la caméra'), findsOneWidget);
 
     FilledButton validerButton() => tester.widget<FilledButton>(
@@ -601,8 +638,9 @@ void main() {
     expect(validerButton().onPressed, isNull);
 
     final option3Finder = find.text(
-      'Expérimental : l\'application OpenQiara enregistre automatiquement mon IP publique. '
-      'Dans le cas d\'une IP dynamique, renouveler l\'association avec la caméra quand l\'IP aura été modifiée par l\'opérateur.',
+      'Je possède une IP publique dynamique\n'
+      'L\'application OpenQiara enregistre automatiquement l\'IP publique active tant que le téléphone est sur le Wi-Fi du domicile\n'
+      'Ne garantit pas l\'accès au système d\'alarme lorsque le téléphone est hors domicile et que l\'IP dynamique a changé depuis le départ du domicile (expérimental).',
     );
     await tester.ensureVisible(option3Finder);
     await tester.tap(option3Finder);
@@ -628,15 +666,16 @@ void main() {
     expect(find.text('Annuler'), findsOneWidget);
     expect(find.text('Valider'), findsOneWidget);
 
-    // Étape 6/6 : Déclaration ID-IP-OQ réussie
+    // Étape 6/6 : détection autonome de l'IP publique réussie (sans API ID-IP-OQ)
     await tester.tap(find.text('Valider'));
     await tester.pumpAndSettle();
-    expect(
-      fakeResolver.associatedIds,
-      ['0123-4567-89ab-cdef-0123-4567-89ab-cdef'],
-    );
+    expect(fakeResolver.publicIpFetchCount, greaterThanOrEqualTo(1));
     expect(
       find.text('Association à la caméra OpenQiara terminée'),
+      findsOneWidget,
+    );
+    expect(
+      find.text('URL configurée : http://203.0.113.42:8353'),
       findsOneWidget,
     );
 
@@ -647,8 +686,22 @@ void main() {
     expect(saved.serverId, '0123-4567-89ab-cdef-0123-4567-89ab-cdef');
     expect(saved.adminPassword, 'NouveauMdp2026');
     expect(saved.connectionMode, CameraConnectionMode.dynamicIdIpOq);
-    expect(saved.directBaseUrl, isEmpty);
+    expect(saved.directBaseUrl, 'http://203.0.113.42:8353');
     expect(saved.localCameraIp, '192.168.1.50');
+    final dynamicNoticeFinder = find.text(
+      'Mise à jour automatique de l\'URL activée.\n'
+      'Ré-associer la caméra OpenQiara pour arrêter.',
+    );
+    expect(dynamicNoticeFinder, findsOneWidget);
+    final dynamicNoticeText = tester.widget<Text>(dynamicNoticeFinder);
+    expect(dynamicNoticeText.textAlign, TextAlign.center);
+    final dynamicNoticeSpans =
+        (dynamicNoticeText.textSpan as TextSpan).children!.cast<TextSpan>();
+    expect(
+      dynamicNoticeSpans.first.text,
+      'Mise à jour automatique de l\'URL activée.\n',
+    );
+    expect(dynamicNoticeSpans.first.style?.color, const Color(0xFFE53935));
     final displayedIdFinder =
         find.text('0123-4567-89ab-cdef-0123-4567-89ab-cdef');
     expect(displayedIdFinder, findsOneWidget);
@@ -762,7 +815,6 @@ void main() {
     await tester.tap(find.text('Valider'));
     await tester.pumpAndSettle();
 
-    expect(fakeResolver.associatedIds, isEmpty);
     expect(
       find.text('Association à la caméra OpenQiara terminée'),
       findsOneWidget,
@@ -779,6 +831,10 @@ void main() {
     expect(saved.adminPassword, 'AdminPass2026');
     expect(find.text('URL de la caméra OpenQiara'), findsOneWidget);
     expect(find.text('http://192.168.1.62'), findsOneWidget);
+    expect(
+      find.textContaining('Mise à jour automatique de l\'URL activée'),
+      findsNothing,
+    );
   });
 
   testWidgets('Parcours d\'association : OUI + Option 1 (IP fixe) et Option 2 (domaine) configurent le port 8353', (
@@ -837,11 +893,16 @@ void main() {
     expect(find.text('Étape 4/6 — Mode de connexion'), findsOneWidget);
     await tester.tap(find.text('Je possède une IP publique fixe'));
     await tester.pumpAndSettle();
-    await tester.enterText(
-      find.widgetWithText(TextFormField, 'IP publique fixe'),
-      '203.0.113.42',
+
+    // Le champ IP publique fixe est pré-rempli automatiquement avec l'IP publique détectée
+    final fixedIpFieldFinder = find.widgetWithText(
+      TextFormField,
+      'IP publique fixe',
     );
-    await tester.pump();
+    final prefilledFixedIpField =
+        tester.widget<TextFormField>(fixedIpFieldFinder);
+    expect(prefilledFixedIpField.controller?.text, '203.0.113.42');
+
     await tester.tap(find.text('Valider'));
     await tester.pumpAndSettle();
 
@@ -866,7 +927,10 @@ void main() {
     expect(saved.directBaseUrl, 'http://203.0.113.42:8353');
     expect(saved.localCameraIp, '192.168.1.62');
     expect(saved.adminPassword, 'KnownValidPass');
-    expect(fakeResolver.associatedIds, isEmpty);
+    expect(
+      find.textContaining('Mise à jour automatique de l\'URL activée'),
+      findsNothing,
+    );
 
     // Option Nom de domaine : vérifie que l'IP locale connue est pré-renseignée à l'étape 2
     await tester.tap(find.text('Associer la caméra OpenQiara'));
@@ -918,7 +982,10 @@ void main() {
     saved = await storage.load();
     expect(saved.connectionMode, CameraConnectionMode.domainName);
     expect(saved.directBaseUrl, 'http://maison.exemple.fr:8353');
-    expect(fakeResolver.associatedIds, isEmpty);
+    expect(
+      find.textContaining('Mise à jour automatique de l\'URL activée'),
+      findsNothing,
+    );
   });
 
   testWidgets('Parcours d\'association (Option 3) annule sans enregistrer si l\'étape 6 échoue', (
@@ -926,7 +993,7 @@ void main() {
   ) async {
     final storage = _FakeSettingsStorage();
     final fakeResolver = _FakeIpResolverClient()
-      ..associateError = Exception('Serveur annuaire injoignable');
+      ..publicIpError = Exception('Services IP publique injoignables');
 
     await tester.pumpWidget(
       ProviderScope(
@@ -971,7 +1038,7 @@ void main() {
     await tester.pumpAndSettle();
 
     final option3Finder = find.textContaining(
-      'Expérimental : l\'application OpenQiara enregistre automatiquement mon IP publique',
+      'Je possède une IP publique dynamique',
     );
     await tester.ensureVisible(option3Finder);
     await tester.tap(option3Finder);
@@ -987,7 +1054,10 @@ void main() {
     await tester.tap(find.text('Valider'));
     await tester.pumpAndSettle();
 
-    expect(find.textContaining('Serveur annuaire injoignable'), findsOneWidget);
+    expect(
+      find.textContaining('Services IP publique injoignables'),
+      findsOneWidget,
+    );
     expect(
       find.text('Le parcours d\'association a été annulé.'),
       findsOneWidget,
@@ -1696,7 +1766,7 @@ void main() {
     );
   });
 
-  testWidgets('SettingsForm gère carte Caméra et carte Système (version, mises à jour, interface web, HomeKit, mot de passe, redémarrage)', (
+  testWidgets('SettingsForm masque la carte Caméra et gère la carte Système (version, mises à jour, HomeKit, mot de passe, redémarrage)', (
     WidgetTester tester,
   ) async {
     late _FakeOpenQiaraNotifier fakeNotifier;
@@ -1714,18 +1784,9 @@ void main() {
     );
     await tester.pumpAndSettle();
 
-    // 0. Carte Caméra : switch Caméra montée à l'envers
-    await tester.scrollUntilVisible(
-      find.text('Caméra montée à l\'envers'),
-      200,
-      scrollable: find.byType(Scrollable).first,
-    );
-    await tester.pumpAndSettle();
-    expect(find.text('Caméra'), findsOneWidget);
-    expect(find.text('Caméra montée à l\'envers'), findsOneWidget);
-    await tester.tap(find.text('Caméra montée à l\'envers'));
-    await tester.pumpAndSettle();
-    expect(fakeNotifier.lastCameraUpsideDown, isTrue);
+    // La carte Caméra / "Caméra montée à l'envers" a été déplacée dans l'onglet Caméras
+    expect(find.text('Caméra montée à l\'envers'), findsNothing);
+    expect(find.text('Caméra'), findsNothing);
 
     // Défile jusqu'à la carte Système
     await tester.scrollUntilVisible(
@@ -2017,6 +2078,1641 @@ void main() {
       expect(uncaughtErrors, isEmpty);
       expect(streamErrors, isEmpty);
     }, _PassthroughHttpOverrides());
+  });
+
+  test('Multi-caméras : attribution des ports externes (8353 réservé, 8354+) et anti-doublon ID/IP', () async {
+    const camLocal = SecondaryCameraConfig(
+      id: 'aaaa-aaaa-aaaa-aaaa-aaaa-aaaa-aaaa-aaaa',
+      name: 'Caméra 2',
+      serverId: 'aaaa-aaaa-aaaa-aaaa-aaaa-aaaa-aaaa-aaaa',
+      adminPassword: 'Password2',
+      connectionMode: CameraConnectionMode.localOnly,
+      directBaseUrl: 'http://192.168.1.70',
+      localCameraIp: '192.168.1.70',
+    );
+    const camExt8354 = SecondaryCameraConfig(
+      id: 'bbbb-bbbb-bbbb-bbbb-bbbb-bbbb-bbbb-bbbb',
+      name: 'Caméra 3',
+      serverId: 'bbbb-bbbb-bbbb-bbbb-bbbb-bbbb-bbbb-bbbb',
+      adminPassword: 'Password3',
+      connectionMode: CameraConnectionMode.fixedPublicIp,
+      directBaseUrl: 'http://203.0.113.42:8354',
+      localCameraIp: '192.168.1.71',
+      externalPort: 8354,
+    );
+    const camExt8355 = SecondaryCameraConfig(
+      id: 'cccc-cccc-cccc-cccc-cccc-cccc-cccc-cccc',
+      name: 'Caméra 4',
+      serverId: 'cccc-cccc-cccc-cccc-cccc-cccc-cccc-cccc',
+      adminPassword: 'Password4',
+      connectionMode: CameraConnectionMode.domainName,
+      directBaseUrl: 'http://maison.exemple.fr:8355',
+      localCameraIp: '192.168.1.72',
+      externalPort: 8355,
+    );
+
+    const base = AppSettings(
+      serverId: '0123-4567-89ab-cdef-0123-4567-89ab-cdef',
+      adminPassword: 'PrimaryPassword',
+      connectionMode: CameraConnectionMode.fixedPublicIp,
+      directBaseUrl: 'http://203.0.113.42:8353',
+      localCameraIp: '192.168.1.50',
+    );
+
+    expect(base.nextAvailableSecondaryExternalPort(), 8354);
+    expect(
+      base.copyWith(secondaryCameras: [camLocal]).nextAvailableSecondaryExternalPort(),
+      8354,
+    );
+    expect(
+      base.copyWith(secondaryCameras: [camLocal, camExt8354]).nextAvailableSecondaryExternalPort(),
+      8355,
+    );
+    expect(
+      base
+          .copyWith(secondaryCameras: [camExt8354, camExt8355])
+          .nextAvailableSecondaryExternalPort(),
+      8356,
+    );
+    // Après suppression de 8354, le premier port libre après 8353 redevient 8354
+    expect(
+      base.copyWith(secondaryCameras: [camExt8355]).nextAvailableSecondaryExternalPort(),
+      8354,
+    );
+
+    expect(
+      IpResolverClient.buildExternalCameraBaseUrl('203.0.113.42', port: 8354),
+      'http://203.0.113.42:8354',
+    );
+
+    final withSecondaries = base.copyWith(secondaryCameras: [camLocal, camExt8354]);
+    expect(
+      withSecondaries.associatedServerIds(includePrimary: true),
+      containsAll([
+        '0123-4567-89ab-cdef-0123-4567-89ab-cdef',
+        'aaaa-aaaa-aaaa-aaaa-aaaa-aaaa-aaaa-aaaa',
+        'bbbb-bbbb-bbbb-bbbb-bbbb-bbbb-bbbb-bbbb',
+      ]),
+    );
+    expect(
+      withSecondaries.associatedLocalIps(includePrimary: true),
+      containsAll(['192.168.1.50', '192.168.1.70', '192.168.1.71']),
+    );
+    expect(
+      withSecondaries.associatedLocalIps(includePrimary: false),
+      isNot(contains('192.168.1.50')),
+    );
+
+    // Round-trip JSON + CRUD via SettingsNotifier
+    final roundTrip = SecondaryCameraConfig.fromJson(camExt8354.toJson());
+    expect(roundTrip.id, camExt8354.id);
+    expect(roundTrip.name, camExt8354.name);
+    expect(roundTrip.externalPort, 8354);
+    expect(roundTrip.localCameraIp, '192.168.1.71');
+
+    final storage = _FakeSettingsStorage();
+    await storage.save(base);
+    final container = ProviderContainer(
+      overrides: [settingsStorageProvider.overrideWithValue(storage)],
+    );
+    addTearDown(container.dispose);
+
+    await container.read(settingsProvider.future);
+    final notifier = container.read(settingsProvider.notifier);
+    await notifier.addSecondaryCamera(camExt8354);
+    expect((await storage.load()).secondaryCameras.length, 1);
+
+    await notifier.renameSecondaryCamera(camExt8354.id, 'Garage');
+    expect((await storage.load()).secondaryCameras.first.name, 'Garage');
+
+    await notifier.updateSecondaryCameraPassword(camExt8354.id, 'NewPass99');
+    expect(
+      (await storage.load()).secondaryCameras.first.adminPassword,
+      'NewPass99',
+    );
+
+    await notifier.removeSecondaryCamera(camExt8354.id);
+    expect((await storage.load()).secondaryCameras, isEmpty);
+  });
+
+  testWidgets('Parcours d\'association caméra secondaire : anti-doublon ID/IP, IP obligatoire sans recherche auto, synchro auto du mot de passe principal et port 8354', (
+    WidgetTester tester,
+  ) async {
+    final storage = _FakeSettingsStorage();
+    final probedUrls = <String>[];
+    final passwordUpdates =
+        <({String baseUrl, String currentPassword, String newPassword})>[];
+    final autoUpdateCalls =
+        <({String baseUrl, bool autoUpdate, String adminPassword})>[];
+    CameraAssociationResult? flowResult;
+
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [
+          settingsStorageProvider.overrideWithValue(storage),
+          ipResolverProvider.overrideWithValue(_FakeIpResolverClient()),
+          localCameraProbeProvider.overrideWithValue((
+            String baseUrl, {
+            String adminPassword = '',
+          }) async {
+            probedUrls.add(baseUrl);
+            return const LocalCameraProbeResult(
+              status: ServerStatus(
+                uptime: 20,
+                mqttConnected: false,
+                sensorCount: 0,
+                version: '1.0.0',
+              ),
+              cameraIp: '192.168.1.70',
+              authState: CameraAuthProbeState.noPasswordRequired,
+            );
+          }),
+          localCameraSetAdminPasswordProvider.overrideWithValue((
+            String baseUrl,
+            String newPassword, {
+            String currentPassword = '',
+          }) async {
+            passwordUpdates.add((
+              baseUrl: baseUrl,
+              currentPassword: currentPassword,
+              newPassword: newPassword,
+            ));
+          }),
+          localCameraSetAutoUpdateProvider.overrideWithValue((
+            String baseUrl,
+            bool autoUpdate, {
+            String adminPassword = '',
+          }) async {
+            autoUpdateCalls.add((
+              baseUrl: baseUrl,
+              autoUpdate: autoUpdate,
+              adminPassword: adminPassword,
+            ));
+          }),
+        ],
+        child: MaterialApp(
+          home: Scaffold(
+            body: Builder(
+              builder: (ctx) => ElevatedButton(
+                onPressed: () async {
+                  flowResult = await showCameraAssociationDialog(
+                    ctx,
+                    adminPassword: 'PrimaryRef2026',
+                    isSecondary: true,
+                    externalPort: 8354,
+                    primaryAutoUpdate: true,
+                    primaryServerId:
+                        '0123-4567-89ab-cdef-0123-4567-89ab-cdef',
+                    primaryLocalIp: '192.168.1.50',
+                    secondaryServerIds: const {
+                      '1111-2222-3333-4444-5555-6666-7777-8888',
+                    },
+                    secondaryLocalIps: const {'192.168.1.60'},
+                  );
+                },
+                child: const Text('Lancer secondaire'),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.text('Lancer secondaire'));
+    await tester.pumpAndSettle();
+    expect(
+      find.text('Associer une caméra secondaire'),
+      findsOneWidget,
+    );
+    expect(
+      find.text('Video seule, ne déclenche pas l\'alarme'),
+      findsNothing,
+    );
+
+    // Étape 1/6 : ID de la caméra principale -> refusé avec message dédié
+    final idField = find.descendant(
+      of: find.byType(AlertDialog),
+      matching: find.byType(TextFormField),
+    );
+    await tester.enterText(idField, '0123456789abcdef0123456789abcdef');
+    await tester.pump();
+    expect(
+      find.text('Identifiant de la caméra principale, opération impossible'),
+      findsOneWidget,
+    );
+    expect(
+      tester
+          .widget<FilledButton>(find.widgetWithText(FilledButton, 'Valider'))
+          .onPressed,
+      isNull,
+    );
+
+    // Étape 1/6 : ID d'une caméra secondaire déjà associée -> refusé avec message dédié
+    await tester.enterText(idField, '11112222333344445555666677778888');
+    await tester.pump();
+    expect(
+      find.text(
+        'Identifiant d\'une caméra secondaire déjà associée, opération impossible',
+      ),
+      findsOneWidget,
+    );
+    expect(
+      tester
+          .widget<FilledButton>(find.widgetWithText(FilledButton, 'Valider'))
+          .onPressed,
+      isNull,
+    );
+
+    // Nouvel ID -> accepté
+    await tester.enterText(idField, 'fedcba9876543210fedcba9876543210');
+    await tester.pump();
+    await tester.tap(find.text('Valider'));
+    await tester.pumpAndSettle();
+
+    // Étape 2/6 : texte spécifique, IP obligatoire, pas de recherche auto
+    expect(
+      find.text(
+        'Vérifiez que vous êtes bien connecté au même réseau Wi-Fi que la caméra OpenQiara',
+      ),
+      findsOneWidget,
+    );
+    expect(
+      find.textContaining('rechercher automatiquement'),
+      findsNothing,
+    );
+    final ipField = find.widgetWithText(
+      TextFormField,
+      'IP locale de la caméra',
+    );
+    expect(ipField, findsOneWidget);
+
+    // Vide -> erreur, aucun appel openqiara.local
+    await tester.tap(find.text('Connexion Caméra'));
+    await tester.pump();
+    expect(probedUrls, isEmpty);
+    expect(
+      find.text('Veuillez saisir l\'IP locale de la caméra (ex. 192.168.1.50).'),
+      findsOneWidget,
+    );
+
+    // IP locale de la caméra principale -> refusée avec message dédié
+    await tester.enterText(ipField, '192.168.1.50');
+    await tester.tap(find.text('Connexion Caméra'));
+    await tester.pump();
+    expect(probedUrls, isEmpty);
+    expect(
+      find.text('IP locale de la caméra principale, opération impossible'),
+      findsOneWidget,
+    );
+
+    // IP locale d'une caméra secondaire déjà associée -> refusée avec message dédié
+    await tester.enterText(ipField, '192.168.1.60');
+    await tester.tap(find.text('Connexion Caméra'));
+    await tester.pump();
+    expect(probedUrls, isEmpty);
+    expect(
+      find.text(
+        'IP locale d\'une caméra secondaire déjà associée, opération impossible',
+      ),
+      findsOneWidget,
+    );
+
+    // Nouvelle IP locale sans mot de passe -> configure automatiquement PrimaryRef2026
+    // sans demander de mot de passe et passe directement à l'étape 4/6
+    await tester.enterText(ipField, '192.168.1.70');
+    await tester.tap(find.text('Connexion Caméra'));
+    await tester.pumpAndSettle();
+    expect(probedUrls, ['http://192.168.1.70']);
+    expect(passwordUpdates, [
+      (
+        baseUrl: 'http://192.168.1.70',
+        currentPassword: '',
+        newPassword: 'PrimaryRef2026',
+      ),
+    ]);
+    expect(find.text('Nouveau mot de passe de la caméra'), findsNothing);
+    expect(find.text('Étape 4/6 — Mode de connexion'), findsOneWidget);
+
+    // Étape 4/6 : IP publique fixe
+    await tester.tap(find.text('Je possède une IP publique fixe'));
+    await tester.pumpAndSettle();
+    await tester.enterText(
+      find.widgetWithText(TextFormField, 'IP publique fixe'),
+      '203.0.113.42',
+    );
+    await tester.pump();
+    await tester.tap(find.text('Valider'));
+    await tester.pumpAndSettle();
+
+    // Étape 5/6 : NAT customisé avec port 8354
+    expect(find.text('Étape 5/6 — Redirection de port (NAT)'), findsOneWidget);
+    expect(find.textContaining('- Port externe : 8354'), findsOneWidget);
+    expect(find.textContaining('- Équipement : 192.168.1.70'), findsOneWidget);
+
+    await tester.tap(find.text('Valider'));
+    await tester.pumpAndSettle();
+    expect(
+      find.text('URL configurée : http://203.0.113.42:8354'),
+      findsOneWidget,
+    );
+
+    await tester.tap(find.text('Terminer'));
+    await tester.pumpAndSettle();
+
+    expect(flowResult, isNotNull);
+    expect(flowResult!.externalPort, 8354);
+    expect(flowResult!.directBaseUrl, 'http://203.0.113.42:8354');
+    expect(flowResult!.localCameraIp, '192.168.1.70');
+    expect(flowResult!.adminPassword, 'PrimaryRef2026');
+    expect(flowResult!.autoUpdate, isTrue);
+    expect(autoUpdateCalls, [
+      (
+        baseUrl: 'http://192.168.1.70',
+        autoUpdate: true,
+        adminPassword: 'PrimaryRef2026',
+      ),
+    ]);
+  });
+
+  testWidgets('Parcours d\'association caméra secondaire avec mot de passe existant : même mot de passe (inchangé) vs mot de passe différent (mis à jour + message)', (
+    WidgetTester tester,
+  ) async {
+    final storage = _FakeSettingsStorage();
+    final passwordUpdates =
+        <({String baseUrl, String currentPassword, String newPassword})>[];
+    String cameraExistingPassword = 'PrimaryRef2026';
+    CameraAssociationResult? flowResult;
+
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [
+          settingsStorageProvider.overrideWithValue(storage),
+          ipResolverProvider.overrideWithValue(_FakeIpResolverClient()),
+          localCameraProbeProvider.overrideWithValue((
+            String baseUrl, {
+            String adminPassword = '',
+          }) async {
+            if (adminPassword == cameraExistingPassword) {
+              return const LocalCameraProbeResult(
+                status: ServerStatus(
+                  uptime: 15,
+                  mqttConnected: false,
+                  sensorCount: 0,
+                  version: '1.0.0',
+                ),
+                cameraIp: '192.168.1.75',
+                authState: CameraAuthProbeState.authenticated,
+              );
+            }
+            return const LocalCameraProbeResult(
+              cameraIp: '192.168.1.75',
+              authState: CameraAuthProbeState.passwordRequired,
+            );
+          }),
+          localCameraSetAdminPasswordProvider.overrideWithValue((
+            String baseUrl,
+            String newPassword, {
+            String currentPassword = '',
+          }) async {
+            passwordUpdates.add((
+              baseUrl: baseUrl,
+              currentPassword: currentPassword,
+              newPassword: newPassword,
+            ));
+          }),
+        ],
+        child: MaterialApp(
+          home: Scaffold(
+            body: Builder(
+              builder: (ctx) => ElevatedButton(
+                onPressed: () async {
+                  flowResult = await showCameraAssociationDialog(
+                    ctx,
+                    adminPassword: 'PrimaryRef2026',
+                    isSecondary: true,
+                    externalPort: 8354,
+                  );
+                },
+                child: const Text('Associer secondaire'),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    // Cas A : la caméra secondaire a déjà le mot de passe principal -> ne le modifie pas
+    await tester.tap(find.text('Associer secondaire'));
+    await tester.pumpAndSettle();
+    await tester.enterText(
+      find.descendant(
+        of: find.byType(AlertDialog),
+        matching: find.byType(TextFormField),
+      ),
+      '11112222333344445555666677778888',
+    );
+    await tester.pump();
+    await tester.tap(find.text('Valider'));
+    await tester.pumpAndSettle();
+    await tester.enterText(
+      find.widgetWithText(TextFormField, 'IP locale de la caméra'),
+      '192.168.1.75',
+    );
+    await tester.tap(find.text('Connexion Caméra'));
+    await tester.pumpAndSettle();
+
+    expect(passwordUpdates, isEmpty);
+    expect(find.text('Étape 4/6 — Mode de connexion'), findsOneWidget);
+    expect(
+      find.text('Le mot de passe de la caméra secondaire a été mis à jour'),
+      findsNothing,
+    );
+    await tester.tap(find.text('Annuler'));
+    await tester.pumpAndSettle();
+
+    // Cas B : la caméra secondaire a un mot de passe différent -> demande l'ancien, le remplace par PrimaryRef2026 et affiche le message
+    cameraExistingPassword = 'OldSecondaryPass';
+    await tester.tap(find.text('Associer secondaire'));
+    await tester.pumpAndSettle();
+    await tester.enterText(
+      find.descendant(
+        of: find.byType(AlertDialog),
+        matching: find.byType(TextFormField),
+      ),
+      '11112222333344445555666677778888',
+    );
+    await tester.pump();
+    await tester.tap(find.text('Valider'));
+    await tester.pumpAndSettle();
+    await tester.enterText(
+      find.widgetWithText(TextFormField, 'IP locale de la caméra'),
+      '192.168.1.75',
+    );
+    await tester.tap(find.text('Connexion Caméra'));
+    await tester.pumpAndSettle();
+
+    expect(find.text('Étape 3/6 — Mot de passe admin'), findsOneWidget);
+    expect(find.text('Saisir le mot de passe admin'), findsOneWidget);
+    await tester.enterText(
+      find.widgetWithText(TextFormField, 'Mot de passe admin'),
+      'OldSecondaryPass',
+    );
+    await tester.tap(find.text('Valider'));
+    await tester.pumpAndSettle();
+
+    expect(passwordUpdates, [
+      (
+        baseUrl: 'http://192.168.1.75',
+        currentPassword: 'OldSecondaryPass',
+        newPassword: 'PrimaryRef2026',
+      ),
+    ]);
+    expect(find.text('Étape 4/6 — Mode de connexion'), findsOneWidget);
+    expect(
+      find.text('Le mot de passe de la caméra secondaire a été mis à jour'),
+      findsOneWidget,
+    );
+
+    await tester.tap(
+      find.text('Réseau local uniquement (sans accès depuis Internet)'),
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Valider'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Terminer'));
+    await tester.pumpAndSettle();
+
+    expect(flowResult, isNotNull);
+    expect(flowResult!.adminPassword, 'PrimaryRef2026');
+  });
+
+  test('Changement global du mot de passe admin : priorité caméra principale, conservation ancien mot de passe si secondaire injoignable et synchro différée', () async {
+    await HttpOverrides.runWithHttpOverrides(() async {
+      var primaryFailPasswordUpdate = true;
+      String primaryPassword = 'OldPass2026';
+
+      var sec2Online = false;
+      String sec1Password = 'OldPass2026';
+      String sec2Password = 'OldPass2026';
+
+      Future<HttpServer> startMockCamera({
+        required String Function() getPassword,
+        required void Function(String) setPassword,
+        required bool Function() isOnline,
+        bool Function()? shouldFailPut,
+      }) async {
+        final srv = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+        addTearDown(() => srv.close(force: true));
+        srv.listen((req) async {
+          if (!isOnline()) {
+            req.response.statusCode = 503;
+            await req.response.close();
+            return;
+          }
+          final expected =
+              OpenQiaraClient.buildAuthHeaders(getPassword())['Authorization'];
+          if (expected != null &&
+              req.headers.value('authorization') != expected) {
+            req.response.statusCode = 401;
+            await req.response.close();
+            return;
+          }
+          if (req.method == 'PUT' && req.uri.path == '/api/v1/config/admin') {
+            if (shouldFailPut != null && shouldFailPut()) {
+              req.response.statusCode = 500;
+              await req.response.close();
+              return;
+            }
+            final body = await utf8.decoder.bind(req).join();
+            final decoded = jsonDecode(body) as Map<String, dynamic>;
+            setPassword(decoded['password'].toString());
+            req.response.statusCode = 200;
+            req.response.headers.contentType = ContentType.json;
+            req.response.write('{"ok":true}');
+            await req.response.close();
+            return;
+          }
+          if (req.uri.path == '/api/v1/events') {
+            req.response.bufferOutput = false;
+            req.response.statusCode = 200;
+            req.response.headers.set('content-type', 'text/event-stream');
+            req.response.write(': connected\n\n');
+            await req.response.flush();
+            return;
+          }
+          req.response.statusCode = 200;
+          req.response.headers.contentType = ContentType.json;
+          req.response.write(
+            '{"uptime":1,"mqtt_connected":false,"sensor_count":0,"version":"1.0"}',
+          );
+          await req.response.close();
+        });
+        return srv;
+      }
+
+      final primarySrv = await startMockCamera(
+        getPassword: () => primaryPassword,
+        setPassword: (p) => primaryPassword = p,
+        isOnline: () => true,
+        shouldFailPut: () => primaryFailPasswordUpdate,
+      );
+      final sec1Srv = await startMockCamera(
+        getPassword: () => sec1Password,
+        setPassword: (p) => sec1Password = p,
+        isOnline: () => true,
+      );
+      final sec2Srv = await startMockCamera(
+        getPassword: () => sec2Password,
+        setPassword: (p) => sec2Password = p,
+        isOnline: () => sec2Online,
+      );
+
+      final storage = _FakeSettingsStorage();
+      await storage.save(
+        AppSettings(
+          serverId: '0123-4567-89ab-cdef-0123-4567-89ab-cdef',
+          adminPassword: primaryPassword,
+          backgroundMonitoring: false,
+          connectionMode: CameraConnectionMode.localOnly,
+          directBaseUrl: 'http://127.0.0.1:${primarySrv.port}',
+          localCameraIp: '127.0.0.1',
+          secondaryCameras: [
+            SecondaryCameraConfig(
+              id: 'sec-1',
+              name: 'Garage',
+              serverId: 'aaaa-aaaa-aaaa-aaaa-aaaa-aaaa-aaaa-aaaa',
+              adminPassword: sec1Password,
+              connectionMode: CameraConnectionMode.localOnly,
+              directBaseUrl: 'http://127.0.0.1:${sec1Srv.port}',
+              localCameraIp: '127.0.0.1',
+              autoUpdate: false,
+            ),
+            SecondaryCameraConfig(
+              id: 'sec-2',
+              name: 'Jardin',
+              serverId: 'bbbb-bbbb-bbbb-bbbb-bbbb-bbbb-bbbb-bbbb',
+              adminPassword: sec2Password,
+              connectionMode: CameraConnectionMode.localOnly,
+              directBaseUrl: 'http://127.0.0.1:${sec2Srv.port}',
+              localCameraIp: '127.0.0.1',
+              autoUpdate: false,
+            ),
+          ],
+        ),
+      );
+
+      final container = ProviderContainer(
+        overrides: [settingsStorageProvider.overrideWithValue(storage)],
+      );
+      addTearDown(container.dispose);
+
+      await container.read(settingsProvider.future);
+      final sub = container.listen(openQiaraProvider, (_, __) {});
+      addTearDown(sub.close);
+      await Future<void>.delayed(const Duration(milliseconds: 120));
+
+      // 1. Si la caméra principale échoue -> aucune secondaire n'est modifiée
+      await expectLater(
+        () => container
+            .read(openQiaraProvider.notifier)
+            .changeAdminPassword('NewPass2026'),
+        throwsA(isA<DioException>()),
+      );
+      expect(primaryPassword, 'OldPass2026');
+      expect(sec1Password, 'OldPass2026');
+      expect(sec2Password, 'OldPass2026');
+      expect((await storage.load()).adminPassword, 'OldPass2026');
+
+      // 2. Principale réussit + sec1 joignable + sec2 injoignable
+      primaryFailPasswordUpdate = false;
+      final pending = await container
+          .read(openQiaraProvider.notifier)
+          .changeAdminPassword('NewPass2026');
+      expect(pending, 1);
+      expect(primaryPassword, 'NewPass2026');
+      expect(sec1Password, 'NewPass2026');
+      expect(sec2Password, 'OldPass2026');
+
+      var saved = await storage.load();
+      expect(saved.adminPassword, 'NewPass2026');
+      expect(saved.secondaryCameras[0].adminPassword, 'NewPass2026');
+      expect(saved.secondaryCameras[1].adminPassword, 'OldPass2026');
+      expect(saved.hasPendingSecondaryPasswordSync, isTrue);
+
+      // 3. sec2 redevient joignable -> synchro automatique aligne son mot de passe
+      sec2Online = true;
+      final syncedCount = await container
+          .read(settingsProvider.notifier)
+          .syncPendingSecondaryPasswords(
+            container.read(secondaryCameraControllerProvider),
+          );
+      expect(syncedCount, 1);
+      expect(sec2Password, 'NewPass2026');
+
+      saved = await storage.load();
+      expect(saved.secondaryCameras[1].adminPassword, 'NewPass2026');
+      expect(saved.hasPendingSecondaryPasswordSync, isFalse);
+    }, _PassthroughHttpOverrides());
+  });
+
+  test('Changement global de autoUpdate : priorité caméra principale, conservation si secondaire injoignable et synchro différée', () async {
+    await HttpOverrides.runWithHttpOverrides(() async {
+      var primaryFailUpdate = true;
+      var primaryAuto = false;
+
+      var sec2Online = false;
+      var sec1Auto = false;
+      var sec2Auto = false;
+
+      Future<HttpServer> startMockCamera({
+        required bool Function() getAuto,
+        required void Function(bool) setAuto,
+        required bool Function() isOnline,
+        bool Function()? shouldFailPut,
+      }) async {
+        final srv = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+        addTearDown(() => srv.close(force: true));
+        srv.listen((req) async {
+          if (!isOnline()) {
+            req.response.statusCode = 503;
+            await req.response.close();
+            return;
+          }
+          if (req.uri.path == '/api/v1/config/update') {
+            if (req.method == 'PUT') {
+              if (shouldFailPut != null && shouldFailPut()) {
+                req.response.statusCode = 500;
+                await req.response.close();
+                return;
+              }
+              final body = await utf8.decoder.bind(req).join();
+              final decoded = jsonDecode(body) as Map<String, dynamic>;
+              setAuto(decoded['auto'] == true);
+            }
+            req.response.statusCode = 200;
+            req.response.headers.contentType = ContentType.json;
+            req.response.write('{"auto":${getAuto()}}');
+            await req.response.close();
+            return;
+          }
+          if (req.uri.path == '/api/v1/events') {
+            req.response.bufferOutput = false;
+            req.response.statusCode = 200;
+            req.response.headers.set('content-type', 'text/event-stream');
+            req.response.write(': connected\n\n');
+            await req.response.flush();
+            return;
+          }
+          req.response.statusCode = 200;
+          req.response.headers.contentType = ContentType.json;
+          req.response.write(
+            '{"uptime":1,"mqtt_connected":false,"sensor_count":0,"version":"1.0"}',
+          );
+          await req.response.close();
+        });
+        return srv;
+      }
+
+      final primarySrv = await startMockCamera(
+        getAuto: () => primaryAuto,
+        setAuto: (v) => primaryAuto = v,
+        isOnline: () => true,
+        shouldFailPut: () => primaryFailUpdate,
+      );
+      final sec1Srv = await startMockCamera(
+        getAuto: () => sec1Auto,
+        setAuto: (v) => sec1Auto = v,
+        isOnline: () => true,
+      );
+      final sec2Srv = await startMockCamera(
+        getAuto: () => sec2Auto,
+        setAuto: (v) => sec2Auto = v,
+        isOnline: () => sec2Online,
+      );
+
+      final storage = _FakeSettingsStorage();
+      await storage.save(
+        AppSettings(
+          serverId: '0123-4567-89ab-cdef-0123-4567-89ab-cdef',
+          adminPassword: '',
+          backgroundMonitoring: false,
+          connectionMode: CameraConnectionMode.localOnly,
+          directBaseUrl: 'http://127.0.0.1:${primarySrv.port}',
+          localCameraIp: '127.0.0.1',
+          autoUpdate: false,
+          secondaryCameras: [
+            SecondaryCameraConfig(
+              id: 'sec-1',
+              name: 'Garage',
+              serverId: 'aaaa-aaaa-aaaa-aaaa-aaaa-aaaa-aaaa-aaaa',
+              adminPassword: '',
+              connectionMode: CameraConnectionMode.localOnly,
+              directBaseUrl: 'http://127.0.0.1:${sec1Srv.port}',
+              localCameraIp: '127.0.0.1',
+              autoUpdate: false,
+            ),
+            SecondaryCameraConfig(
+              id: 'sec-2',
+              name: 'Jardin',
+              serverId: 'bbbb-bbbb-bbbb-bbbb-bbbb-bbbb-bbbb-bbbb',
+              adminPassword: '',
+              connectionMode: CameraConnectionMode.localOnly,
+              directBaseUrl: 'http://127.0.0.1:${sec2Srv.port}',
+              localCameraIp: '127.0.0.1',
+              autoUpdate: false,
+            ),
+          ],
+        ),
+      );
+
+      final container = ProviderContainer(
+        overrides: [settingsStorageProvider.overrideWithValue(storage)],
+      );
+      addTearDown(container.dispose);
+
+      await container.read(settingsProvider.future);
+      final sub = container.listen(openQiaraProvider, (_, __) {});
+      addTearDown(sub.close);
+      await Future<void>.delayed(const Duration(milliseconds: 120));
+
+      // 1. Si la caméra principale échoue -> aucune secondaire n'est modifiée
+      await expectLater(
+        () => container.read(openQiaraProvider.notifier).setAutoUpdate(true),
+        throwsA(isA<DioException>()),
+      );
+      expect(primaryAuto, isFalse);
+      expect(sec1Auto, isFalse);
+      expect(sec2Auto, isFalse);
+
+      // 2. Principale réussit + sec1 joignable + sec2 injoignable
+      primaryFailUpdate = false;
+      final pending =
+          await container.read(openQiaraProvider.notifier).setAutoUpdate(true);
+      expect(pending, 1);
+      expect(primaryAuto, isTrue);
+      expect(sec1Auto, isTrue);
+      expect(sec2Auto, isFalse);
+
+      var saved = await storage.load();
+      expect(saved.autoUpdate, isTrue);
+      expect(saved.secondaryCameras[0].autoUpdate, isTrue);
+      expect(saved.secondaryCameras[1].autoUpdate, isFalse);
+      expect(saved.hasPendingSecondaryAutoUpdateSync, isTrue);
+
+      // 3. sec2 redevient joignable -> synchro différée aligne autoUpdate
+      sec2Online = true;
+      final synced = await container
+          .read(settingsProvider.notifier)
+          .syncPendingSecondarySettings(
+            container.read(secondaryCameraControllerProvider),
+          );
+      expect(synced, 1);
+      expect(sec2Auto, isTrue);
+
+      saved = await storage.load();
+      expect(saved.secondaryCameras[1].autoUpdate, isTrue);
+      expect(saved.hasPendingSecondaryAutoUpdateSync, isFalse);
+    }, _PassthroughHttpOverrides());
+  });
+
+  testWidgets('SecondaryCameraCard affiche le statut de connexion, se replie/déplie et gère Lire, Stop, Renommer, Supprimer et Retourner', (
+    WidgetTester tester,
+  ) async {
+    bool played = false;
+    bool stopped = false;
+    String? renamedTo;
+    bool deleted = false;
+    bool expanded = false;
+    bool isPlaying = false;
+    bool upsideDown = false;
+    bool? toggledUpsideDownTo;
+
+    const cam = SecondaryCameraConfig(
+      id: 'aaaa-aaaa-aaaa-aaaa-aaaa-aaaa-aaaa-aaaa',
+      name: 'Caméra 2',
+      serverId: 'aaaa-aaaa-aaaa-aaaa-aaaa-aaaa-aaaa-aaaa',
+      adminPassword: 'SecondPass2026',
+      connectionMode: CameraConnectionMode.localOnly,
+      directBaseUrl: 'http://192.168.1.70',
+      localCameraIp: '192.168.1.70',
+    );
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: StatefulBuilder(
+            builder: (context, setState) => SingleChildScrollView(
+              child: SecondaryCameraCard(
+                camera: cam,
+                connectionStatus: CameraTileConnectionStatus.unreachable,
+                expanded: expanded,
+                onToggleExpand: () => setState(() => expanded = !expanded),
+                activeVideoController: null,
+                isPlaying: isPlaying,
+                actionInProgress: false,
+                upsideDown: upsideDown,
+                onToggleUpsideDown: (next) async {
+                  toggledUpsideDownTo = next;
+                  setState(() => upsideDown = next);
+                },
+                onPlay: () async {
+                  played = true;
+                  setState(() => isPlaying = true);
+                },
+                onStop: () async {
+                  stopped = true;
+                  setState(() => isPlaying = false);
+                },
+                onRename: (name) async => renamedTo = name,
+                onDelete: () async => deleted = true,
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    // Repliée par défaut : nom + statut de connexion uniquement, pas de boutons ni statut vidéo
+    expect(find.text('Caméra 2'), findsOneWidget);
+    expect(find.text('Injoignable'), findsOneWidget);
+    expect(find.text('Arrêté'), findsNothing);
+    expect(find.text('Lire'), findsNothing);
+    expect(find.text('Renommer'), findsNothing);
+    expect(find.text('Retourner'), findsNothing);
+
+    // Dépliage par tap sur l'en-tête
+    await tester.tap(find.text('Caméra 2'));
+    await tester.pumpAndSettle();
+    expect(find.text('Lire'), findsOneWidget);
+    expect(find.text('Stop'), findsOneWidget);
+    expect(find.text('Retourner'), findsOneWidget);
+
+    final flipBtnFinder = find.byKey(const ValueKey('camera_upside_down_button'));
+    expect(flipBtnFinder, findsOneWidget);
+
+    // Vérifie l'ordre (Retourner, Renommer, Supprimer) et l'alignement sur la même ligne
+    await tester.ensureVisible(flipBtnFinder);
+    await tester.pumpAndSettle();
+    final flipCenter = tester.getCenter(find.text('Retourner'));
+    final renameCenter = tester.getCenter(find.text('Renommer'));
+    final deleteCenter = tester.getCenter(find.text('Supprimer'));
+    expect((renameCenter.dy - deleteCenter.dy).abs(), lessThan(2.0));
+    expect((renameCenter.dy - flipCenter.dy).abs(), lessThan(2.0));
+    expect(flipCenter.dx, lessThan(renameCenter.dx));
+    expect(renameCenter.dx, lessThan(deleteCenter.dx));
+
+    // État repos : Retourner, Lire et Stop ont tous le même style (OutlinedButton, police bleue) que Renommer
+    final renameBtnFinder = find.widgetWithText(OutlinedButton, 'Renommer');
+    final deleteBtnFinder = find.widgetWithText(OutlinedButton, 'Supprimer');
+    final playBtnFinder = find.ancestor(
+      of: find.text('Lire'),
+      matching: find.byType(OutlinedButton),
+    );
+    final stopBtnFinder = find.ancestor(
+      of: find.text('Stop'),
+      matching: find.byType(OutlinedButton),
+    );
+    final restingFlipStyle = tester.widget<OutlinedButton>(flipBtnFinder).style!;
+    final renameStyle = tester.widget<OutlinedButton>(renameBtnFinder).style!;
+    final playStyle = tester.widget<OutlinedButton>(playBtnFinder).style!;
+    final stopStyle = tester.widget<OutlinedButton>(stopBtnFinder).style!;
+    final primaryBlue = renameStyle.foregroundColor?.resolve({});
+    expect(restingFlipStyle.foregroundColor?.resolve({}), primaryBlue);
+    expect(playStyle.foregroundColor?.resolve({}), primaryBlue);
+    expect(stopStyle.foregroundColor?.resolve({}), primaryBlue);
+
+    // Les 3 boutons Retourner/Renommer/Supprimer sont justifiés sur la même largeur totale que Lire/Stop
+    final playRect = tester.getRect(playBtnFinder);
+    final stopRect = tester.getRect(stopBtnFinder);
+    final flipRect = tester.getRect(flipBtnFinder);
+    final deleteRect = tester.getRect(deleteBtnFinder);
+    expect((flipRect.left - playRect.left).abs(), lessThan(1.0));
+    expect((deleteRect.right - stopRect.right).abs(), lessThan(1.0));
+
+    // État relâché (OutlinedButton) -> appui -> état enfoncé/actif (FilledButton)
+    expect(tester.widget(flipBtnFinder), isA<OutlinedButton>());
+    expect(tester.widget<OutlinedButton>(flipBtnFinder).onPressed, isNotNull);
+    await tester.tap(flipBtnFinder);
+    await tester.pumpAndSettle();
+    expect(toggledUpsideDownTo, isTrue);
+    expect(tester.widget(flipBtnFinder), isA<FilledButton>());
+    expect(tester.widget<FilledButton>(flipBtnFinder).onPressed, isNotNull);
+
+    await tester.ensureVisible(find.text('Lire'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Lire'));
+    await tester.pumpAndSettle();
+    expect(played, isTrue);
+
+    // En cours de lecture vidéo, les 3 boutons Retourner, Renommer et Supprimer sont grisés
+    expect(tester.widget<FilledButton>(flipBtnFinder).onPressed, isNull);
+    expect(tester.widget<OutlinedButton>(renameBtnFinder).onPressed, isNull);
+    expect(tester.widget<OutlinedButton>(deleteBtnFinder).onPressed, isNull);
+
+    await tester.ensureVisible(find.text('Stop'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Stop'));
+    await tester.pumpAndSettle();
+    expect(stopped, isTrue);
+    expect(tester.widget<FilledButton>(flipBtnFinder).onPressed, isNotNull);
+    expect(tester.widget<OutlinedButton>(renameBtnFinder).onPressed, isNotNull);
+    expect(tester.widget<OutlinedButton>(deleteBtnFinder).onPressed, isNotNull);
+
+    // Nouvel appui -> revient à l'état relâché (OutlinedButton)
+    await tester.ensureVisible(flipBtnFinder);
+    await tester.pumpAndSettle();
+    await tester.tap(flipBtnFinder);
+    await tester.pumpAndSettle();
+    expect(toggledUpsideDownTo, isFalse);
+    expect(tester.widget(flipBtnFinder), isA<OutlinedButton>());
+
+    // Renommer
+    await tester.ensureVisible(find.text('Renommer'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Renommer'));
+    await tester.pumpAndSettle();
+    await tester.enterText(
+      find.descendant(
+        of: find.byType(AlertDialog),
+        matching: find.byType(TextField),
+      ),
+      'Garage',
+    );
+    await tester.tap(find.text('Enregistrer'));
+    await tester.pumpAndSettle();
+    expect(renamedTo, 'Garage');
+
+    // Supprimer
+    await tester.ensureVisible(find.text('Supprimer'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Supprimer'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.widgetWithText(FilledButton, 'Supprimer'));
+    await tester.pumpAndSettle();
+    expect(deleted, isTrue);
+  });
+
+  testWidgets('Accordéon des tuiles Caméra : une seule ouverte (principale par défaut) et arrêt du flux au repli', (
+    WidgetTester tester,
+  ) async {
+    String? expandedId = 'primary';
+    String? playingId;
+    final stoppedIds = <String>[];
+
+    const secondaryCam = SecondaryCameraConfig(
+      id: 'cam-2',
+      name: 'Garage',
+      serverId: 'aaaa-aaaa-aaaa-aaaa-aaaa-aaaa-aaaa-aaaa',
+      adminPassword: 'SecondPass2026',
+      connectionMode: CameraConnectionMode.localOnly,
+      directBaseUrl: 'http://192.168.1.70',
+      localCameraIp: '192.168.1.70',
+    );
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: StatefulBuilder(
+            builder: (context, setState) {
+              void toggle(String id) {
+                setState(() {
+                  if (expandedId == id) {
+                    if (playingId == id) {
+                      stoppedIds.add(id);
+                      playingId = null;
+                    }
+                    expandedId = null;
+                  } else {
+                    if (playingId != null && playingId != id) {
+                      stoppedIds.add(playingId!);
+                      playingId = null;
+                    }
+                    expandedId = id;
+                  }
+                });
+              }
+
+              return SingleChildScrollView(
+                child: Column(
+                  children: [
+                    CameraTileCard(
+                      cameraKey: 'primary',
+                      name: 'Caméra principale',
+                      connectionStatus: CameraTileConnectionStatus.connected,
+                      expanded: expandedId == 'primary',
+                      onToggleExpand: () => toggle('primary'),
+                      activeVideoController: null,
+                      isPlaying: playingId == 'primary',
+                      actionInProgress: false,
+                      onPlay: () async => setState(() => playingId = 'primary'),
+                      onStop: () async => setState(() => playingId = null),
+                    ),
+                    SecondaryCameraCard(
+                      camera: secondaryCam,
+                      connectionStatus: CameraTileConnectionStatus.connected,
+                      expanded: expandedId == secondaryCam.id,
+                      onToggleExpand: () => toggle(secondaryCam.id),
+                      activeVideoController: null,
+                      isPlaying: playingId == secondaryCam.id,
+                      actionInProgress: false,
+                      onPlay: () async =>
+                          setState(() => playingId = secondaryCam.id),
+                      onStop: () async => setState(() => playingId = null),
+                      onRename: (_) async {},
+                      onDelete: () async {},
+                    ),
+                  ],
+                ),
+              );
+            },
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    // Par défaut : principale dépliée (1 bouton Lire), secondaire repliée
+    // Sur la caméra principale, Renommer et Supprimer sont affichés mais toujours grisés (désactivés)
+    expect(find.text('Caméra principale'), findsOneWidget);
+    expect(find.text('Garage'), findsOneWidget);
+    expect(find.text('Connectée'), findsNWidgets(2));
+    expect(
+      tester.widget<Text>(find.text('Connectée').first).style?.color,
+      Colors.green,
+    );
+    expect(find.text('Lire'), findsOneWidget);
+    expect(find.widgetWithText(OutlinedButton, 'Renommer'), findsOneWidget);
+    expect(find.widgetWithText(OutlinedButton, 'Supprimer'), findsOneWidget);
+    expect(
+      tester
+          .widget<OutlinedButton>(
+            find.widgetWithText(OutlinedButton, 'Renommer'),
+          )
+          .onPressed,
+      isNull,
+    );
+    expect(
+      tester
+          .widget<OutlinedButton>(
+            find.widgetWithText(OutlinedButton, 'Supprimer'),
+          )
+          .onPressed,
+      isNull,
+    );
+
+    // Lance la lecture sur la caméra principale -> bouton Lire grisé, puis déplie Garage -> stoppe et replie la principale
+    OutlinedButton playButton() => tester.widget<OutlinedButton>(
+          find.ancestor(
+            of: find.text('Lire'),
+            matching: find.byType(OutlinedButton),
+          ),
+        );
+    expect(playButton().onPressed, isNotNull);
+
+    await tester.ensureVisible(find.text('Lire'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Lire'));
+    await tester.pumpAndSettle();
+    expect(playingId, 'primary');
+    expect(playButton().onPressed, isNull);
+
+    await tester.ensureVisible(find.text('Garage'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Garage'));
+    await tester.pumpAndSettle();
+    expect(stoppedIds, ['primary']);
+    expect(expandedId, 'cam-2');
+    expect(find.text('Lire'), findsOneWidget);
+    expect(playButton().onPressed, isNotNull);
+    expect(find.text('Renommer'), findsOneWidget);
+    expect(
+      tester
+          .widget<OutlinedButton>(
+            find.widgetWithText(OutlinedButton, 'Renommer'),
+          )
+          .onPressed,
+      isNotNull,
+    );
+    expect(
+      tester
+          .widget<OutlinedButton>(
+            find.widgetWithText(OutlinedButton, 'Supprimer'),
+          )
+          .onPressed,
+      isNotNull,
+    );
+
+    // Lance la lecture sur Garage -> bouton Lire grisé, puis replie Garage -> stoppe Garage
+    await tester.ensureVisible(find.text('Lire'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Lire'));
+    await tester.pumpAndSettle();
+    expect(playingId, 'cam-2');
+    expect(playButton().onPressed, isNull);
+
+    await tester.ensureVisible(find.text('Garage'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Garage'));
+    await tester.pumpAndSettle();
+    expect(stoppedIds, ['primary', 'cam-2']);
+    expect(expandedId, isNull);
+    expect(find.text('Lire'), findsNothing);
+  });
+
+  test('IpResolverClient.fetchPublicIpv4 interroge les services en cascade et n\'accepte que les IPv4 valides', () async {
+    await HttpOverrides.runWithHttpOverrides(() async {
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(() => server.close(force: true));
+
+      final requestedPaths = <String>[];
+      server.listen((req) {
+        requestedPaths.add(req.uri.path);
+        if (req.uri.path == '/fail') {
+          req.response.statusCode = 503;
+          req.response.close();
+          return;
+        }
+        if (req.uri.path == '/ipv6') {
+          req.response.statusCode = 200;
+          req.response.write('2001:db8::1\n');
+          req.response.close();
+          return;
+        }
+        req.response.statusCode = 200;
+        req.response.write('92.162.140.242\n');
+        req.response.close();
+      });
+
+      final client = IpResolverClient();
+      final base = 'http://127.0.0.1:${server.port}';
+      final ip = await client.fetchPublicIpv4(
+        endpoints: ['$base/fail', '$base/ipv6', '$base/ok'],
+      );
+      expect(ip, '92.162.140.242');
+      expect(requestedPaths, ['/fail', '/ipv6', '/ok']);
+    }, _PassthroughHttpOverrides());
+  });
+
+  test('refreshDynamicPublicIpIfAtHome met à jour principale et secondaires dynamiques uniquement au domicile', () async {
+    final storage = _FakeSettingsStorage();
+    await storage.save(
+      const AppSettings(
+        serverId: '0123-4567-89ab-cdef-0123-4567-89ab-cdef',
+        adminPassword: 'PrimaryPass2026',
+        connectionMode: CameraConnectionMode.dynamicIdIpOq,
+        directBaseUrl: 'http://92.162.140.10:8353',
+        localCameraIp: '192.168.1.50',
+        secondaryCameras: [
+          SecondaryCameraConfig(
+            id: 'sec-dyn',
+            name: 'Jardin',
+            serverId: 'aaaa-aaaa-aaaa-aaaa-aaaa-aaaa-aaaa-aaaa',
+            adminPassword: 'PrimaryPass2026',
+            connectionMode: CameraConnectionMode.dynamicIdIpOq,
+            directBaseUrl: 'http://92.162.140.10:8354',
+            localCameraIp: '192.168.1.70',
+            externalPort: 8354,
+          ),
+          SecondaryCameraConfig(
+            id: 'sec-local',
+            name: 'Garage',
+            serverId: 'bbbb-bbbb-bbbb-bbbb-bbbb-bbbb-bbbb-bbbb',
+            adminPassword: 'PrimaryPass2026',
+            connectionMode: CameraConnectionMode.localOnly,
+            directBaseUrl: 'http://192.168.1.71',
+            localCameraIp: '192.168.1.71',
+          ),
+        ],
+      ),
+    );
+
+    final resolver = _FakeIpResolverClient()..publicIp = '92.162.140.99';
+    var atHome = false;
+
+    Future<LocalCameraProbeResult> probe(
+      String baseUrl, {
+      String adminPassword = '',
+    }) async {
+      if (!atHome) throw Exception('Hors réseau local');
+      expect(baseUrl, 'http://192.168.1.50');
+      expect(adminPassword, 'PrimaryPass2026');
+      return const LocalCameraProbeResult(
+        cameraIp: '192.168.1.50',
+        authState: CameraAuthProbeState.authenticated,
+      );
+    }
+
+    final container = ProviderContainer(
+      overrides: [settingsStorageProvider.overrideWithValue(storage)],
+    );
+    addTearDown(container.dispose);
+    await container.read(settingsProvider.future);
+
+    // 1. Hors du domicile (4G/5G ou autre Wi-Fi) -> aucune modification !
+    final updatedAway = await container
+        .read(settingsProvider.notifier)
+        .refreshDynamicPublicIpIfAtHome(probe: probe, resolver: resolver);
+    expect(updatedAway, isFalse);
+    expect((await storage.load()).directBaseUrl, 'http://92.162.140.10:8353');
+    expect(
+      (await storage.load()).secondaryCameras[0].directBaseUrl,
+      'http://92.162.140.10:8354',
+    );
+
+    // 2. Au domicile + IP publique inchangée -> aucune écriture inutile
+    atHome = true;
+    resolver.publicIp = '92.162.140.10';
+    final updatedSame = await container
+        .read(settingsProvider.notifier)
+        .refreshDynamicPublicIpIfAtHome(probe: probe, resolver: resolver);
+    expect(updatedSame, isFalse);
+
+    // 3. Au domicile + nouvelle IP publique -> met à jour principale (:8353) et secondaire dynamique (:8354),
+    // sans toucher à la caméra secondaire en mode local
+    resolver.publicIp = '92.162.140.99';
+    final updatedChanged = await container
+        .read(settingsProvider.notifier)
+        .refreshDynamicPublicIpIfAtHome(probe: probe, resolver: resolver);
+    expect(updatedChanged, isTrue);
+
+    final saved = await storage.load();
+    expect(saved.directBaseUrl, 'http://92.162.140.99:8353');
+    expect(
+      saved.secondaryCameras[0].directBaseUrl,
+      'http://92.162.140.99:8354',
+    );
+    expect(
+      saved.secondaryCameras[1].directBaseUrl,
+      'http://192.168.1.71',
+    );
+  });
+
+  testWidgets('CameraStartupCountdown décompte 12→1 puis bascule en attente fluide au-delà de 12 s', (
+    WidgetTester tester,
+  ) async {
+    await tester.pumpWidget(
+      const MaterialApp(
+        home: Scaffold(
+          body: SizedBox(
+            width: 360,
+            height: 202,
+            child: CameraStartupCountdown(),
+          ),
+        ),
+      ),
+    );
+
+    expect(find.text('12'), findsOneWidget);
+    expect(find.text('Ouverture du flux vidéo…'), findsOneWidget);
+
+    for (var expected = 11; expected >= 1; expected--) {
+      await tester.pump(const Duration(seconds: 1));
+      expect(find.text('$expected'), findsOneWidget);
+    }
+
+    // Au-delà de 12 secondes : pas de "0" figé, bascule sur l'icône caméra + libellé connexion
+    await tester.pump(const Duration(seconds: 1));
+    expect(find.text('0'), findsNothing);
+    expect(
+      find.byKey(const ValueKey('countdown_connecting_icon')),
+      findsOneWidget,
+    );
+    expect(find.text('Connexion au flux…'), findsOneWidget);
+  });
+
+  testWidgets('CameraTileCard affiche le compte à rebours (12 s) et l\'arrête dès que le flux démarre', (
+    WidgetTester tester,
+  ) async {
+    bool isLoading = true;
+    late void Function(VoidCallback) update;
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: StatefulBuilder(
+            builder: (context, setState) {
+              update = setState;
+              return SingleChildScrollView(
+                child: CameraTileCard(
+                  cameraKey: 'primary',
+                  name: 'Caméra principale',
+                  connectionStatus: CameraTileConnectionStatus.connected,
+                  expanded: true,
+                  onToggleExpand: () {},
+                  activeVideoController: null,
+                  isPlaying: false,
+                  isLoadingStream: isLoading,
+                  actionInProgress: false,
+                  onPlay: () async {},
+                  onStop: () async {},
+                ),
+              );
+            },
+          ),
+        ),
+      ),
+    );
+
+    await tester.pump();
+    expect(find.byType(CameraStartupCountdown), findsOneWidget);
+    expect(find.text('12'), findsOneWidget);
+
+    // Simule un démarrage rapide après 3 s (sans attendre 0)
+    await tester.pump(const Duration(seconds: 3));
+    expect(find.text('9'), findsOneWidget);
+
+    final playBtn = tester.widget<OutlinedButton>(
+      find.ancestor(
+        of: find.text('Lire'),
+        matching: find.byType(OutlinedButton),
+      ),
+    );
+    expect(playBtn.onPressed, isNull);
+
+    // Le flux démarre -> arrêt immédiat et masquage du compte à rebours
+    update(() => isLoading = false);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 250));
+    expect(find.byType(CameraStartupCountdown), findsNothing);
+  });
+
+  test('isCameraFirstFrameReady détecte correctement l\'arrivée de la première image vidéo', () {
+    expect(isCameraFirstFrameReady(const PlayerState()), isFalse);
+    expect(
+      isCameraFirstFrameReady(
+        const PlayerState(playing: true, buffering: false),
+      ),
+      isFalse,
+    );
+    expect(
+      isCameraFirstFrameReady(
+        const PlayerState(
+          playing: false,
+          width: 1280,
+          height: 720,
+          buffering: false,
+        ),
+      ),
+      isFalse,
+    );
+    // Dès que les dimensions vidéo arrivent en lecture (même si HLS signale buffering), la vidéo est prête
+    expect(
+      isCameraFirstFrameReady(
+        const PlayerState(
+          playing: true,
+          width: 1280,
+          height: 720,
+          buffering: true,
+          position: Duration.zero,
+        ),
+      ),
+      isTrue,
+    );
+    expect(
+      isCameraFirstFrameReady(
+        const PlayerState(
+          playing: true,
+          videoParams: VideoParams(w: 1280, h: 720),
+          buffering: true,
+        ),
+      ),
+      isTrue,
+    );
+    expect(
+      isCameraFirstFrameReady(
+        const PlayerState(
+          playing: true,
+          width: 1280,
+          height: 720,
+          buffering: false,
+        ),
+      ),
+      isTrue,
+    );
+    expect(
+      isCameraFirstFrameReady(
+        const PlayerState(
+          playing: true,
+          position: Duration(milliseconds: 250),
+        ),
+      ),
+      isTrue,
+    );
+  });
+
+  test('SecondaryCameraController lit et règle upside_down via GET/PUT /api/v1/config/camera de la caméra ciblée', () async {
+    await HttpOverrides.runWithHttpOverrides(() async {
+      var serverUpsideDown = false;
+      String? lastAuthHeader;
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(() => server.close(force: true));
+
+      server.listen((req) async {
+        lastAuthHeader = req.headers.value('authorization');
+        if (req.uri.path == '/api/v1/config/camera' && req.method == 'GET') {
+          req.response.statusCode = 200;
+          req.response.headers.contentType = ContentType.json;
+          req.response.write('{"upside_down":$serverUpsideDown}');
+          await req.response.close();
+          return;
+        }
+        if (req.uri.path == '/api/v1/config/camera' && req.method == 'PUT') {
+          final body = await utf8.decoder.bind(req).join();
+          final decoded = jsonDecode(body) as Map<String, dynamic>;
+          serverUpsideDown = decoded['upside_down'] == true;
+          req.response.statusCode = 200;
+          req.response.headers.contentType = ContentType.json;
+          req.response.write('{"upside_down":$serverUpsideDown}');
+          await req.response.close();
+          return;
+        }
+        req.response.statusCode = 404;
+        await req.response.close();
+      });
+
+      final cam = SecondaryCameraConfig(
+        id: 'sec-flip',
+        name: 'Jardin',
+        serverId: 'aaaa-aaaa-aaaa-aaaa-aaaa-aaaa-aaaa-aaaa',
+        adminPassword: 'SecretPass2026',
+        connectionMode: CameraConnectionMode.localOnly,
+        directBaseUrl: 'http://127.0.0.1:${server.port}',
+        localCameraIp: '127.0.0.1',
+      );
+      final controller = SecondaryCameraController();
+
+      expect(await controller.fetchUpsideDown(cam), isFalse);
+      expect(await controller.setUpsideDown(cam, true), isTrue);
+      expect(serverUpsideDown, isTrue);
+      expect(await controller.fetchUpsideDown(cam), isTrue);
+      expect(
+        lastAuthHeader,
+        'Basic ${base64Encode(utf8.encode('admin:SecretPass2026'))}',
+      );
+    }, _PassthroughHttpOverrides());
+  });
+
+  testWidgets('Parcours d\'association caméra principale : accepte son propre ID/IP, refuse ID/IP d\'une caméra secondaire avec message dédié', (
+    WidgetTester tester,
+  ) async {
+    final storage = _FakeSettingsStorage();
+    await storage.save(
+      const AppSettings(
+        serverId: '0123-4567-89ab-cdef-0123-4567-89ab-cdef',
+        adminPassword: 'PrimaryPass2026',
+        connectionMode: CameraConnectionMode.localOnly,
+        directBaseUrl: 'http://192.168.1.50',
+        localCameraIp: '192.168.1.50',
+        secondaryCameras: [
+          SecondaryCameraConfig(
+            id: '1111-2222-3333-4444-5555-6666-7777-8888',
+            name: 'Garage',
+            serverId: '1111-2222-3333-4444-5555-6666-7777-8888',
+            adminPassword: 'PrimaryPass2026',
+            connectionMode: CameraConnectionMode.localOnly,
+            directBaseUrl: 'http://192.168.1.60',
+            localCameraIp: '192.168.1.60',
+          ),
+        ],
+      ),
+    );
+
+    String nextAutoProbeIp = '192.168.1.60';
+
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [
+          settingsStorageProvider.overrideWithValue(storage),
+          openQiaraProvider.overrideWith(_FakeOpenQiaraNotifier.new),
+          ipResolverProvider.overrideWithValue(_FakeIpResolverClient()),
+          localCameraProbeProvider.overrideWithValue((
+            String baseUrl, {
+            String adminPassword = '',
+          }) async {
+            final resolvedIp = baseUrl.contains('openqiara.local')
+                ? nextAutoProbeIp
+                : IpResolverClient.extractCleanHost(baseUrl);
+            return LocalCameraProbeResult(
+              cameraIp: resolvedIp,
+              authState: CameraAuthProbeState.authenticated,
+            );
+          }),
+        ],
+        child: const MaterialApp(home: Scaffold(body: SettingsForm())),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.text('Associer la caméra OpenQiara'));
+    await tester.pumpAndSettle();
+
+    // Étape 1/6 : ID d'une caméra secondaire associée -> refusé avec message dédié
+    final idField = find.descendant(
+      of: find.byType(AlertDialog),
+      matching: find.byType(TextFormField),
+    );
+    await tester.enterText(idField, '11112222333344445555666677778888');
+    await tester.pump();
+    expect(
+      find.text(
+        'Identifiant d\'une caméra secondaire associée. Supprimer la caméra secondaire dans l\'onglet Caméras, et recommencer',
+      ),
+      findsOneWidget,
+    );
+    expect(
+      tester
+          .widget<FilledButton>(find.widgetWithText(FilledButton, 'Valider'))
+          .onPressed,
+      isNull,
+    );
+
+    // Étape 1/6 : ID de la caméra principale -> accepté, continue le parcours
+    await tester.enterText(idField, '0123456789abcdef0123456789abcdef');
+    await tester.pump();
+    expect(
+      tester
+          .widget<FilledButton>(find.widgetWithText(FilledButton, 'Valider'))
+          .onPressed,
+      isNotNull,
+    );
+    await tester.tap(find.text('Valider'));
+    await tester.pumpAndSettle();
+
+    // Étape 2/6 : IP locale d'une caméra secondaire saisie -> refusée avec message dédié
+    final ipField = find.widgetWithText(
+      TextFormField,
+      'IP locale de la caméra (optionnel)',
+    );
+    await tester.enterText(ipField, '192.168.1.60');
+    await tester.tap(find.text('Connexion Caméra'));
+    await tester.pump();
+    expect(
+      find.text(
+        'IP locale d\'une caméra secondaire associée. Supprimer la caméra secondaire dans l\'onglet Caméras, et recommencer',
+      ),
+      findsOneWidget,
+    );
+
+    // Étape 2/6 : IP locale d'une caméra secondaire trouvée automatiquement -> refusée aussi
+    await tester.enterText(ipField, '');
+    await tester.tap(find.text('Connexion Caméra'));
+    await tester.pumpAndSettle();
+    expect(
+      find.text(
+        'IP locale d\'une caméra secondaire associée. Supprimer la caméra secondaire dans l\'onglet Caméras, et recommencer',
+      ),
+      findsOneWidget,
+    );
+
+    // Étape 2/6 : IP locale de la caméra principale -> acceptée, passe à l'étape 4/6
+    nextAutoProbeIp = '192.168.1.50';
+    await tester.enterText(ipField, '192.168.1.50');
+    await tester.tap(find.text('Connexion Caméra'));
+    await tester.pumpAndSettle();
+    expect(find.text('Étape 4/6 — Mode de connexion'), findsOneWidget);
   });
 }
 

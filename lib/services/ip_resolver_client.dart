@@ -1,14 +1,15 @@
 import 'dart:io';
 import 'package:dio/dio.dart';
-import 'package:dio/io.dart';
 import 'package:flutter/services.dart';
 
-/// Client d'interrogation du service d'annuaire IP OpenQiara (`https://15.236.93.108:6328`)
-/// validé par le certificat racine interne embarqué (`assets/certs/root.crt`).
+/// Utilitaire d'identifiant OpenQiara, de construction d'URLs et de détection
+/// autonome de l'adresse IPv4 publique (AWS -> Cloudflare -> ipify).
 class IpResolverClient {
-  static const String directoryHost = '15.236.93.108';
-  static const String directoryBaseUrl = 'https://$directoryHost:6328';
-  static const String rootCertAssetPath = 'assets/certs/root.crt';
+  static const List<String> publicIpEndpoints = [
+    'https://checkip.amazonaws.com',
+    'https://ipv4.icanhazip.com',
+    'https://api.ipify.org',
+  ];
   static const String openQiaraScheme = 'http';
   static const int openQiaraPort = 8353;
 
@@ -18,33 +19,17 @@ class IpResolverClient {
   static final RegExp _compactHexPattern = RegExp(r'^[0-9a-fA-F]{32}$');
 
   Dio? _dio;
-  Future<Dio>? _dioFuture;
 
   IpResolverClient({Dio? dio}) : _dio = dio;
 
-  Future<Dio> _getDio() {
-    if (_dio != null) return Future.value(_dio!);
-    return _dioFuture ??= _createPinnedDio();
-  }
-
-  Future<Dio> _createPinnedDio() async {
-    final certData = await rootBundle.load(rootCertAssetPath);
-    final securityContext = SecurityContext(withTrustedRoots: false)
-      ..setTrustedCertificatesBytes(certData.buffer.asUint8List());
-
-    final dio = Dio(
+  Dio _getDio() {
+    return _dio ??= Dio(
       BaseOptions(
-        baseUrl: directoryBaseUrl,
-        connectTimeout: const Duration(seconds: 5),
-        receiveTimeout: const Duration(seconds: 10),
-        headers: const {'Accept': 'application/json'},
+        connectTimeout: const Duration(seconds: 3),
+        receiveTimeout: const Duration(seconds: 3),
+        responseType: ResponseType.plain,
       ),
     );
-    dio.httpClientAdapter = IOHttpClientAdapter(
-      createHttpClient: () => HttpClient(context: securityContext),
-    );
-    _dio = dio;
-    return dio;
   }
 
   /// Vérifie le format `XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX`
@@ -215,6 +200,14 @@ class IpResolverClient {
     return host.isNotEmpty && InternetAddress.tryParse(host) != null;
   }
 
+  /// Vérifie qu'une chaîne correspond à une adresse IPv4 valide.
+  static bool isValidIpv4Address(String raw) {
+    final host = extractCleanHost(raw);
+    if (host.isEmpty) return false;
+    final addr = InternetAddress.tryParse(host);
+    return addr != null && addr.type == InternetAddressType.IPv4;
+  }
+
   /// Vérifie qu'une chaîne correspond à un nom de domaine valide (ex. `maison.exemple.fr`).
   static bool isValidDomainName(String raw) {
     final host = extractCleanHost(raw);
@@ -231,93 +224,60 @@ class IpResolverClient {
     return buildOpenQiaraBaseUrl(host, port: 80);
   }
 
-  /// Construit l'URL extérieure de la caméra sur le port 8353 : `http://<IP ou DOMAINE>:8353`.
-  static String buildExternalCameraBaseUrl(String ipOrDomain) {
+  /// Construit l'URL extérieure de la caméra sur le port attribué (8353 par défaut) :
+  /// `http://<IP ou DOMAINE>:<port>`.
+  static String buildExternalCameraBaseUrl(
+    String ipOrDomain, {
+    int port = openQiaraPort,
+  }) {
     final host = extractCleanHost(ipOrDomain);
-    return buildOpenQiaraBaseUrl(host, port: openQiaraPort);
+    return buildOpenQiaraBaseUrl(host, port: port);
   }
 
-  /// Déclare l'identifiant auprès du service ID-IP-OQ (`POST /api/associate`)
-  /// via son IP fixe (`https://15.236.93.108:6328`) en mode automatique
-  /// (l'API enregistre l'IP publique de l'appelant).
-  /// Retourne l'adresse IP enregistrée par l'API.
-  Future<String> associateServerId(String serverId) async {
-    final normalized = normalizeServerId(serverId);
-    if (!isValidServerId(normalized)) {
-      throw const FormatException(
-        'Identifiant serveur invalide (32 caractères hexadécimaux attendus).',
-      );
+  /// Détecte l'adresse IPv4 publique du réseau courant en interrogeant en cascade
+  /// AWS (`checkip.amazonaws.com`), Cloudflare (`ipv4.icanhazip.com`) et ipify (`api.ipify.org`).
+  Future<String> fetchPublicIpv4({
+    List<String> endpoints = publicIpEndpoints,
+  }) async {
+    final dio = _getDio();
+    Object? lastError;
+
+    for (final endpoint in endpoints) {
+      try {
+        final res = await dio.get<String>(
+          endpoint,
+          options: Options(
+            responseType: ResponseType.plain,
+            sendTimeout: const Duration(seconds: 3),
+            receiveTimeout: const Duration(seconds: 3),
+          ),
+        );
+        final candidate = (res.data ?? '').trim();
+        if (isValidIpv4Address(candidate)) {
+          return candidate;
+        }
+      } catch (e) {
+        lastError = e;
+      }
     }
 
-    final dio = await _getDio();
-    final res = await dio.post(
-      '/api/associate',
-      data: {'id': normalized},
-      options: Options(contentType: Headers.jsonContentType),
-    );
-    if (res.data is! Map) {
-      throw const FormatException(
-        'Réponse invalide du service d\'association ID-IP.',
-      );
-    }
-    final data = res.data as Map;
-    final status = data['status']?.toString().toLowerCase();
-    if (status != null && status != 'ok') {
+    if (lastError != null) {
       throw FormatException(
-        'Échec de l\'association ID-IP (statut : $status).',
+        'Impossible de déterminer l\'IP publique (${formatError(lastError)}).',
       );
     }
-    return data['ip']?.toString().trim() ?? '';
-  }
-
-  /// Interroge `GET /api/ip/{identifier}` et retourne l'adresse IP associée.
-  Future<String> resolveIp(String serverId) async {
-    final normalized = normalizeServerId(serverId);
-    if (!isValidServerId(normalized)) {
-      throw const FormatException(
-        'Identifiant serveur invalide (32 caractères hexadécimaux attendus).',
-      );
-    }
-
-    final dio = await _getDio();
-    final res = await dio.get('/api/ip/${Uri.encodeComponent(normalized)}');
-    if (res.data is! Map) {
-      throw const FormatException(
-        'Réponse invalide du service de résolution IP.',
-      );
-    }
-    final ip = (res.data as Map)['ip']?.toString().trim() ?? '';
-    if (ip.isEmpty) {
-      throw const FormatException(
-        'Aucune adresse IP retournée pour cet identifiant.',
-      );
-    }
-    return ip;
-  }
-
-  /// Résout l'identifiant et retourne l'URL complète `http://<ip>:8353`.
-  Future<String> resolveBaseUrl(String serverId) async {
-    final ip = await resolveIp(serverId);
-    return buildOpenQiaraBaseUrl(ip);
+    throw const FormatException(
+      'Impossible de déterminer l\'IP publique (aucune IPv4 valide retournée).',
+    );
   }
 
   static String formatError(Object error) {
     if (error is DioException) {
       final code = error.response?.statusCode;
-      if (code == 400) {
-        return 'Identifiant OpenQiara invalide (HTTP 400).';
-      }
-      if (code == 404) {
-        return 'Identifiant OpenQiara inconnu dans l\'annuaire (HTTP 404).';
-      }
-      if (code == 422) {
-        return 'Format de requête invalide pour l\'annuaire IP (HTTP 422).';
-      }
-      final body = error.response?.data;
-      if (body is Map && body['detail'] != null) {
-        return 'Annuaire IP HTTP ${code ?? "?"} : ${body['detail']}';
-      }
-      return 'Annuaire IP HTTP ${code ?? "ERR"} : ${error.message ?? error.type.name}';
+      return 'HTTP ${code ?? "ERR"} : ${error.message ?? error.type.name}';
+    }
+    if (error is FormatException) {
+      return error.message;
     }
     return error.toString();
   }

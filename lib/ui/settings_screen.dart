@@ -98,7 +98,9 @@ class _SettingsFormState extends ConsumerState<SettingsForm> {
       _localCameraIp = nextLocalIp;
     });
 
-    final next = AppSettings(
+    final current =
+        ref.read(settingsProvider).valueOrNull ?? const AppSettings.empty();
+    final next = current.copyWith(
       serverId: nextServerId,
       adminPassword: nextPassword,
       backgroundMonitoring: nextBg,
@@ -118,10 +120,19 @@ class _SettingsFormState extends ConsumerState<SettingsForm> {
   }
 
   Future<void> _startCameraAssociation() async {
+    final currentSettings =
+        ref.read(settingsProvider).valueOrNull ?? const AppSettings.empty();
     final result = await showCameraAssociationDialog(
       context,
       adminPassword: _adminPassword,
       initialLocalIp: _localCameraIp,
+      externalPort: IpResolverClient.openQiaraPort,
+      primaryServerId: currentSettings.serverId,
+      primaryLocalIp: currentSettings.knownLocalCameraIp,
+      secondaryServerIds:
+          currentSettings.associatedServerIds(includePrimary: false),
+      secondaryLocalIps:
+          currentSettings.associatedLocalIps(includePrimary: false),
     );
     if (result == null || !mounted) return;
     await _persistAndReconnect(
@@ -174,23 +185,22 @@ class _SettingsFormState extends ConsumerState<SettingsForm> {
   }
 
   Future<void> _toggleAutoUpdate(bool enabled) async {
-    await _runSystemAction(
-      () => ref.read(openQiaraProvider.notifier).setAutoUpdate(enabled),
-      successMessage: enabled
-          ? 'Mises à jour de la caméra activées.'
-          : 'Mises à jour de la caméra désactivées.',
-    );
-  }
-
-  Future<void> _toggleCameraUpsideDown(bool upsideDown) async {
-    await _runSystemAction(
-      () => ref
-          .read(openQiaraProvider.notifier)
-          .setCameraUpsideDown(upsideDown),
-      successMessage: upsideDown
-          ? 'Image de la caméra retournée (180°).'
-          : 'Orientation normale de la caméra rétablie.',
-    );
+    await _runSystemAction(() async {
+      final pendingCount =
+          await ref.read(openQiaraProvider.notifier).setAutoUpdate(enabled);
+      if (mounted) {
+        final baseMsg = enabled
+            ? 'Mises à jour de la caméra activées.'
+            : 'Mises à jour de la caméra désactivées.';
+        final msg = pendingCount > 0
+            ? '$baseMsg $pendingCount caméra(s) secondaire(s) seront '
+                'synchronisées dès qu\'elles seront joignables.'
+            : baseMsg;
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text(msg)),
+        );
+      }
+    });
   }
 
   Future<void> _toggleHomeKit(bool currentlyEnabled) async {
@@ -247,18 +257,23 @@ class _SettingsFormState extends ConsumerState<SettingsForm> {
     );
     if (newPassword == null || !mounted) return;
 
-    await _runSystemAction(
-      () async {
-        await ref
-            .read(openQiaraProvider.notifier)
-            .changeAdminPassword(newPassword);
-        if (mounted) {
-          _adminPassword = newPassword;
-        }
-      },
-      successMessage:
-          'Mot de passe admin de la caméra mis à jour. Reconnexion en cours...',
-    );
+    int pendingSecondaries = 0;
+    await _runSystemAction(() async {
+      pendingSecondaries = await ref
+          .read(openQiaraProvider.notifier)
+          .changeAdminPassword(newPassword);
+      if (mounted) {
+        _adminPassword = newPassword;
+        final msg = pendingSecondaries > 0
+            ? 'Mot de passe admin mis à jour. '
+                '$pendingSecondaries caméra(s) secondaire(s) seront '
+                'synchronisées dès qu\'elles seront joignables.'
+            : 'Mot de passe admin mis à jour. Reconnexion en cours...';
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text(msg)),
+        );
+      }
+    });
   }
 
   Future<void> _confirmRebootCamera() async {
@@ -488,6 +503,28 @@ class _SettingsFormState extends ConsumerState<SettingsForm> {
                     ),
                   ),
                 ),
+                if (_connectionMode == CameraConnectionMode.dynamicIdIpOq &&
+                    hasCameraUrl) ...[
+                  const SizedBox(height: 8),
+                  Text.rich(
+                    TextSpan(
+                      style: theme.textTheme.bodySmall?.copyWith(
+                        color: scheme.onSurfaceVariant,
+                        height: 1.35,
+                      ),
+                      children: const [
+                        TextSpan(
+                          text: 'Mise à jour automatique de l\'URL activée.\n',
+                          style: TextStyle(color: dangerRed),
+                        ),
+                        TextSpan(
+                          text: 'Ré-associer la caméra OpenQiara pour arrêter.',
+                        ),
+                      ],
+                    ),
+                    textAlign: TextAlign.center,
+                  ),
+                ],
                 const SizedBox(height: 14),
                 OutlinedButton.icon(
                   onPressed: _startCameraAssociation,
@@ -507,43 +544,6 @@ class _SettingsFormState extends ConsumerState<SettingsForm> {
                 ),
               ],
             ),
-          ),
-        ),
-        const SizedBox(height: 16),
-        Card(
-          margin: EdgeInsets.zero,
-          clipBehavior: Clip.antiAlias,
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              if (_systemBusy) const LinearProgressIndicator(minHeight: 2),
-              Padding(
-                padding: const EdgeInsets.all(16),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: [
-                    Text(
-                      'Caméra',
-                      style: theme.textTheme.titleMedium?.copyWith(
-                        fontWeight: FontWeight.w700,
-                      ),
-                    ),
-                    const SizedBox(height: 8),
-                    SwitchListTile(
-                      contentPadding: EdgeInsets.zero,
-                      value: appState.cameraUpsideDown ?? false,
-                      onChanged: canUseSystemActions
-                          ? _toggleCameraUpsideDown
-                          : null,
-                      title: const Text('Caméra montée à l\'envers'),
-                      subtitle: const Text(
-                        'Retourne l\'image de 180° sur tous les flux',
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-            ],
           ),
         ),
         const SizedBox(height: 16),
@@ -860,6 +860,8 @@ class CameraAssociationResult {
   final CameraConnectionMode connectionMode;
   final String directBaseUrl;
   final String localCameraIp;
+  final int? externalPort;
+  final bool? autoUpdate;
 
   const CameraAssociationResult({
     required this.serverId,
@@ -867,6 +869,8 @@ class CameraAssociationResult {
     required this.connectionMode,
     required this.directBaseUrl,
     required this.localCameraIp,
+    this.externalPort,
+    this.autoUpdate,
   });
 }
 
@@ -875,11 +879,19 @@ class CameraAssociationResult {
 bool shouldLaunchAssociationOnStartup(AppSettings settings) =>
     !settings.isConfigured;
 
-/// Ouvre la popup du parcours d'association de la caméra OpenQiara.
+/// Ouvre la popup du parcours d'association de la caméra OpenQiara
+/// (caméra principale ou caméra secondaire lorsque [isSecondary] vaut `true`).
 Future<CameraAssociationResult?> showCameraAssociationDialog(
   BuildContext context, {
   String adminPassword = '',
   String initialLocalIp = '',
+  bool isSecondary = false,
+  int externalPort = IpResolverClient.openQiaraPort,
+  bool? primaryAutoUpdate,
+  String primaryServerId = '',
+  String primaryLocalIp = '',
+  Set<String> secondaryServerIds = const {},
+  Set<String> secondaryLocalIps = const {},
 }) {
   return showDialog<CameraAssociationResult>(
     context: context,
@@ -887,7 +899,22 @@ Future<CameraAssociationResult?> showCameraAssociationDialog(
     builder: (_) => _AssociateCameraDialog(
       adminPassword: adminPassword,
       initialLocalIp: initialLocalIp,
+      isSecondary: isSecondary,
+      externalPort: externalPort,
+      primaryAutoUpdate: primaryAutoUpdate,
+      primaryServerId: primaryServerId,
+      primaryLocalIp: primaryLocalIp,
+      secondaryServerIds: secondaryServerIds,
+      secondaryLocalIps: secondaryLocalIps,
     ),
+  );
+}
+
+/// Ouvre la boîte de dialogue réutilisable de changement du mot de passe admin.
+Future<String?> showChangeAdminPasswordDialog(BuildContext context) {
+  return showDialog<String>(
+    context: context,
+    builder: (_) => const _ChangeAdminPasswordDialog(),
   );
 }
 
@@ -903,10 +930,24 @@ enum _AssociationStep {
 class _AssociateCameraDialog extends ConsumerStatefulWidget {
   final String adminPassword;
   final String initialLocalIp;
+  final bool isSecondary;
+  final int externalPort;
+  final bool? primaryAutoUpdate;
+  final String primaryServerId;
+  final String primaryLocalIp;
+  final Set<String> secondaryServerIds;
+  final Set<String> secondaryLocalIps;
 
   const _AssociateCameraDialog({
     required this.adminPassword,
     this.initialLocalIp = '',
+    this.isSecondary = false,
+    this.externalPort = IpResolverClient.openQiaraPort,
+    this.primaryAutoUpdate,
+    this.primaryServerId = '',
+    this.primaryLocalIp = '',
+    this.secondaryServerIds = const {},
+    this.secondaryLocalIps = const {},
   });
 
   @override
@@ -922,7 +963,9 @@ class _AssociateCameraDialogState
   final _domainCtrl = TextEditingController();
   final _idCtrl = TextEditingController();
   late final TextEditingController _localIpCtrl = TextEditingController(
-    text: IpResolverClient.extractCleanHost(widget.initialLocalIp),
+    text: widget.isSecondary
+        ? ''
+        : IpResolverClient.extractCleanHost(widget.initialLocalIp),
   );
   final _step3FormKey = GlobalKey<FormState>();
   final _newAdminPasswordCtrl = TextEditingController();
@@ -946,13 +989,18 @@ class _AssociateCameraDialogState
   bool _step3CreatePasswordMode = false;
   bool _step3Busy = false;
   String? _step3Error;
+  String? _step4InfoMessage;
   bool _obscureNewAdminPassword = true;
   bool _obscureConfirmAdminPassword = true;
   bool _obscureExistingAdminPassword = true;
   late String _validatedAdminPassword = widget.adminPassword;
+  bool? _syncedAutoUpdate;
 
   // Étape 4 : choix du mode de connexion (4 options)
   CameraConnectionMode? _selectedMode;
+  bool _publicIpLookupStarted = false;
+  bool _publicIpLoading = false;
+  String? _detectedPublicIp;
 
   // Étape 6 : déclaration OpenQiara / finalisation
   bool _step4Busy = false;
@@ -960,8 +1008,68 @@ class _AssociateCameraDialogState
   String? _step4Error;
   CameraConnectionMode _finalMode = CameraConnectionMode.dynamicIdIpOq;
   String _finalDirectBaseUrl = '';
+  int? _finalExternalPort;
+
+  String get _normalizedPrimaryId =>
+      IpResolverClient.normalizeServerId(widget.primaryServerId);
+
+  String get _normalizedPrimaryLocalIp =>
+      IpResolverClient.extractCleanHost(widget.primaryLocalIp).toLowerCase();
+
+  Set<String> get _normalizedSecondaryIds => widget.secondaryServerIds
+      .map(IpResolverClient.normalizeServerId)
+      .where((id) => id.isNotEmpty)
+      .toSet();
+
+  Set<String> get _normalizedSecondaryLocalIps => widget.secondaryLocalIps
+      .map((ip) => IpResolverClient.extractCleanHost(ip).toLowerCase())
+      .where((ip) => ip.isNotEmpty)
+      .toSet();
 
   bool get _isIdValid => IpResolverClient.isValidServerId(_idCtrl.text);
+
+  String? get _duplicateIdError {
+    if (!_isIdValid) return null;
+    final normalized = IpResolverClient.normalizeServerId(_idCtrl.text);
+    if (!widget.isSecondary) {
+      if (_normalizedSecondaryIds.contains(normalized)) {
+        return 'Identifiant d\'une caméra secondaire associée. '
+            'Supprimer la caméra secondaire dans l\'onglet Caméras, et recommencer';
+      }
+      return null;
+    }
+    if (_normalizedPrimaryId.isNotEmpty && normalized == _normalizedPrimaryId) {
+      return 'Identifiant de la caméra principale, opération impossible';
+    }
+    if (_normalizedSecondaryIds.contains(normalized)) {
+      return 'Identifiant d\'une caméra secondaire déjà associée, opération impossible';
+    }
+    return null;
+  }
+
+  String? _duplicateLocalIpErrorFor(String rawIp) {
+    final cleanIp = IpResolverClient.extractCleanHost(rawIp).toLowerCase();
+    if (cleanIp.isEmpty) return null;
+    if (!widget.isSecondary) {
+      if (_normalizedSecondaryLocalIps.contains(cleanIp)) {
+        return 'IP locale d\'une caméra secondaire associée. '
+            'Supprimer la caméra secondaire dans l\'onglet Caméras, et recommencer';
+      }
+      return null;
+    }
+    if (_normalizedPrimaryLocalIp.isNotEmpty &&
+        cleanIp == _normalizedPrimaryLocalIp) {
+      return 'IP locale de la caméra principale, opération impossible';
+    }
+    if (_normalizedSecondaryLocalIps.contains(cleanIp)) {
+      return 'IP locale d\'une caméra secondaire déjà associée, opération impossible';
+    }
+    return null;
+  }
+
+  bool get _isDuplicateId => _duplicateIdError != null;
+
+  bool get _canValidateStep1 => _isIdValid && !_isDuplicateId;
 
   bool get _isStep4ModeValid => switch (_selectedMode) {
         CameraConnectionMode.localOnly => true,
@@ -1004,7 +1112,7 @@ class _AssociateCameraDialogState
   }
 
   void _validateStep1Id() {
-    if (!_isIdValid) return;
+    if (!_canValidateStep1) return;
     setState(() {
       _validatedId = IpResolverClient.normalizeServerId(_idCtrl.text);
       _step = _AssociationStep.checkCameraConnection;
@@ -1014,12 +1122,67 @@ class _AssociateCameraDialogState
     });
   }
 
+  Future<void> _prefetchPublicIp() async {
+    if (_publicIpLookupStarted) return;
+    _publicIpLookupStarted = true;
+    if (mounted) setState(() => _publicIpLoading = true);
+    try {
+      final ip = await ref.read(ipResolverProvider).fetchPublicIpv4();
+      if (!mounted || _cancelled) return;
+      setState(() {
+        _detectedPublicIp = ip;
+        _publicIpLoading = false;
+        if (_fixedIpCtrl.text.trim().isEmpty) {
+          _fixedIpCtrl.text = ip;
+          _fixedIpCtrl.selection = TextSelection.collapsed(offset: ip.length);
+        }
+      });
+    } catch (_) {
+      if (mounted && !_cancelled) {
+        setState(() => _publicIpLoading = false);
+      }
+    }
+  }
+
+  void _enterStep4ConnectionMode() {
+    _step = _AssociationStep.connectionMode;
+    unawaited(_prefetchPublicIp());
+  }
+
+  Future<bool?> _syncSecondaryAutoUpdateIfNeeded(
+    String localUrl,
+    String adminPassword,
+  ) async {
+    final targetAutoUpdate = widget.primaryAutoUpdate;
+    if (!widget.isSecondary || targetAutoUpdate == null) return null;
+    try {
+      await ref.read(localCameraSetAutoUpdateProvider)(
+        localUrl,
+        targetAutoUpdate,
+        adminPassword: adminPassword,
+      );
+      return targetAutoUpdate;
+    } catch (_) {
+      // Sera resynchronisé automatiquement dès que la caméra répondra
+      return null;
+    }
+  }
+
   Future<void> _checkCameraConnection() async {
     if (_step2Busy) return;
 
     final rawManualIp = _localIpCtrl.text.trim();
     String targetUrl;
-    if (rawManualIp.isNotEmpty) {
+    if (rawManualIp.isEmpty) {
+      if (widget.isSecondary) {
+        setState(() {
+          _localIpValidationError =
+              'Veuillez saisir l\'IP locale de la caméra (ex. 192.168.1.50).';
+        });
+        return;
+      }
+      targetUrl = _defaultLocalUrl;
+    } else {
       targetUrl = OpenQiaraClient.normalizeLocalCameraUrl(rawManualIp);
       final uri = Uri.tryParse(targetUrl);
       if (uri == null || uri.host.isEmpty) {
@@ -1029,8 +1192,13 @@ class _AssociateCameraDialogState
         });
         return;
       }
-    } else {
-      targetUrl = _defaultLocalUrl;
+      final duplicateManualIpError = _duplicateLocalIpErrorFor(rawManualIp);
+      if (duplicateManualIpError != null) {
+        setState(() {
+          _localIpValidationError = duplicateManualIpError;
+        });
+        return;
+      }
     }
 
     setState(() {
@@ -1039,15 +1207,26 @@ class _AssociateCameraDialogState
       _localIpValidationError = null;
     });
 
+    final knownPassword = widget.adminPassword;
+
     try {
       final probe = ref.read(localCameraProbeProvider);
       final result = await probe(
         targetUrl,
-        adminPassword: widget.adminPassword,
+        adminPassword: knownPassword,
       );
       if (!mounted || _cancelled) return;
       final resolvedLocalIp = IpResolverClient.extractCleanHost(result.cameraIp);
-      if (resolvedLocalIp.isNotEmpty) {
+      final duplicateResolvedIpError =
+          _duplicateLocalIpErrorFor(resolvedLocalIp);
+      if (duplicateResolvedIpError != null) {
+        setState(() {
+          _step2Busy = false;
+          _step2Error = duplicateResolvedIpError;
+        });
+        return;
+      }
+      if (!widget.isSecondary && resolvedLocalIp.isNotEmpty) {
         await ref
             .read(settingsProvider.notifier)
             .saveLocalCameraIp(resolvedLocalIp);
@@ -1058,17 +1237,66 @@ class _AssociateCameraDialogState
           ? IpResolverClient.buildLocalCameraBaseUrl(resolvedLocalIp)
           : targetUrl;
 
+      // Caméra secondaire sans mot de passe : configure automatiquement
+      // le mot de passe de la caméra principale sans rien demander à l'utilisateur.
+      if (widget.isSecondary &&
+          result.authState == CameraAuthProbeState.noPasswordRequired) {
+        if (knownPassword.isNotEmpty) {
+          await ref.read(localCameraSetAdminPasswordProvider)(
+            localUrl,
+            knownPassword,
+            currentPassword: '',
+          );
+          if (!mounted || _cancelled) return;
+        }
+        final syncedAutoUpdate =
+            await _syncSecondaryAutoUpdateIfNeeded(localUrl, knownPassword);
+        if (!mounted || _cancelled) return;
+        setState(() {
+          _step2Busy = false;
+          _validatedLocalCameraIp = resolvedLocalIp;
+          _validatedLocalCameraUrl = localUrl;
+          _validatedAdminPassword = knownPassword;
+          _syncedAutoUpdate = syncedAutoUpdate;
+          _step3Busy = false;
+          _step3Error = null;
+          _step4InfoMessage = null;
+          _enterStep4ConnectionMode();
+        });
+        return;
+      }
+
+      if (widget.isSecondary &&
+          result.authState == CameraAuthProbeState.authenticated) {
+        final syncedAutoUpdate =
+            await _syncSecondaryAutoUpdateIfNeeded(localUrl, knownPassword);
+        if (!mounted || _cancelled) return;
+        setState(() {
+          _step2Busy = false;
+          _validatedLocalCameraIp = resolvedLocalIp;
+          _validatedLocalCameraUrl = localUrl;
+          _validatedAdminPassword = knownPassword;
+          _syncedAutoUpdate = syncedAutoUpdate;
+          _step3Busy = false;
+          _step3Error = null;
+          _step4InfoMessage = null;
+          _enterStep4ConnectionMode();
+        });
+        return;
+      }
+
       setState(() {
         _step2Busy = false;
         _validatedLocalCameraIp = resolvedLocalIp;
         _validatedLocalCameraUrl = localUrl;
         _step3Busy = false;
+        _step4InfoMessage = null;
 
         switch (result.authState) {
           case CameraAuthProbeState.authenticated:
-            _validatedAdminPassword = widget.adminPassword;
+            _validatedAdminPassword = knownPassword;
             _step3Error = null;
-            _step = _AssociationStep.connectionMode;
+            _enterStep4ConnectionMode();
             break;
           case CameraAuthProbeState.noPasswordRequired:
             _step3CreatePasswordMode = true;
@@ -1080,7 +1308,7 @@ class _AssociateCameraDialogState
           case CameraAuthProbeState.passwordRequired:
             _step3CreatePasswordMode = false;
             _existingAdminPasswordCtrl.clear();
-            _step3Error = widget.adminPassword.isNotEmpty
+            _step3Error = !widget.isSecondary && knownPassword.isNotEmpty
                 ? 'Le mot de passe enregistré a été refusé par la caméra.'
                 : null;
             _step = _AssociationStep.adminPassword;
@@ -1094,7 +1322,7 @@ class _AssociateCameraDialogState
           : e.toString();
       setState(() {
         _step2Busy = false;
-        _step2Error = targetUrl == _defaultLocalUrl
+        _step2Error = !widget.isSecondary && targetUrl == _defaultLocalUrl
             ? 'L\'application n\'a pas pu trouver la caméra sur le réseau. '
                 'Saisir l\'IP locale de la caméra'
             : 'Impossible de joindre $targetUrl/api/v1/status ($details). '
@@ -1118,12 +1346,14 @@ class _AssociateCameraDialogState
         await ref.read(localCameraSetAdminPasswordProvider)(
           _validatedLocalCameraUrl,
           newPassword,
+          currentPassword: '',
         );
         if (!mounted || _cancelled) return;
         setState(() {
           _step3Busy = false;
           _validatedAdminPassword = newPassword;
-          _step = _AssociationStep.connectionMode;
+          _step4InfoMessage = null;
+          _enterStep4ConnectionMode();
         });
       } catch (e) {
         if (!mounted || _cancelled) return;
@@ -1156,10 +1386,46 @@ class _AssociateCameraDialogState
         return;
       }
 
+      // Caméra secondaire avec un mot de passe différent de la caméra principale :
+      // remplace le mot de passe par celui de la caméra principale.
+      if (widget.isSecondary &&
+          widget.adminPassword.isNotEmpty &&
+          candidatePassword != widget.adminPassword) {
+        await ref.read(localCameraSetAdminPasswordProvider)(
+          _validatedLocalCameraUrl,
+          widget.adminPassword,
+          currentPassword: candidatePassword,
+        );
+        if (!mounted || _cancelled) return;
+        final syncedAutoUpdate = await _syncSecondaryAutoUpdateIfNeeded(
+          _validatedLocalCameraUrl,
+          widget.adminPassword,
+        );
+        if (!mounted || _cancelled) return;
+        setState(() {
+          _step3Busy = false;
+          _validatedAdminPassword = widget.adminPassword;
+          _syncedAutoUpdate = syncedAutoUpdate;
+          _step4InfoMessage =
+              'Le mot de passe de la caméra secondaire a été mis à jour';
+          _enterStep4ConnectionMode();
+        });
+        return;
+      }
+
+      final syncedAutoUpdate = widget.isSecondary
+          ? await _syncSecondaryAutoUpdateIfNeeded(
+              _validatedLocalCameraUrl,
+              candidatePassword,
+            )
+          : null;
+      if (!mounted || _cancelled) return;
       setState(() {
         _step3Busy = false;
         _validatedAdminPassword = candidatePassword;
-        _step = _AssociationStep.connectionMode;
+        _syncedAutoUpdate = syncedAutoUpdate;
+        _step4InfoMessage = null;
+        _enterStep4ConnectionMode();
       });
     } catch (e) {
       if (!mounted || _cancelled) return;
@@ -1201,6 +1467,7 @@ class _AssociateCameraDialogState
         _finalDirectBaseUrl = IpResolverClient.buildLocalCameraBaseUrl(
           _validatedLocalCameraIp,
         );
+        _finalExternalPort = null;
         _step4Busy = false;
         _step4Success = true;
         _step4Error = null;
@@ -1213,7 +1480,9 @@ class _AssociateCameraDialogState
         _finalMode = CameraConnectionMode.fixedPublicIp;
         _finalDirectBaseUrl = IpResolverClient.buildExternalCameraBaseUrl(
           _fixedIpCtrl.text,
+          port: widget.externalPort,
         );
+        _finalExternalPort = widget.externalPort;
         _step4Busy = false;
         _step4Success = true;
         _step4Error = null;
@@ -1226,7 +1495,9 @@ class _AssociateCameraDialogState
         _finalMode = CameraConnectionMode.domainName;
         _finalDirectBaseUrl = IpResolverClient.buildExternalCameraBaseUrl(
           _domainCtrl.text,
+          port: widget.externalPort,
         );
+        _finalExternalPort = widget.externalPort;
         _step4Busy = false;
         _step4Success = true;
         _step4Error = null;
@@ -1234,19 +1505,27 @@ class _AssociateCameraDialogState
       return;
     }
 
-    // Mode dynamique : déclaration via l'API ID-IP-OQ sur son IP fixe
+    // Mode IP publique dynamique : détection autonome de l'IPv4 publique (sans API ID-IP-OQ)
     setState(() {
       _finalMode = CameraConnectionMode.dynamicIdIpOq;
       _finalDirectBaseUrl = '';
+      _finalExternalPort = widget.externalPort;
       _step4Busy = true;
       _step4Success = false;
       _step4Error = null;
     });
 
     try {
-      await ref.read(ipResolverProvider).associateServerId(_validatedId);
+      final publicIp = (_detectedPublicIp != null &&
+              IpResolverClient.isValidIpv4Address(_detectedPublicIp!))
+          ? _detectedPublicIp!
+          : await ref.read(ipResolverProvider).fetchPublicIpv4();
       if (!mounted || _cancelled) return;
       setState(() {
+        _finalDirectBaseUrl = IpResolverClient.buildExternalCameraBaseUrl(
+          publicIp,
+          port: widget.externalPort,
+        );
         _step4Busy = false;
         _step4Success = true;
       });
@@ -1445,6 +1724,38 @@ class _AssociateCameraDialogState
       mainAxisSize: MainAxisSize.min,
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
+        if (_step4InfoMessage != null) ...[
+          Container(
+            padding: const EdgeInsets.all(10),
+            margin: const EdgeInsets.only(bottom: 12),
+            decoration: BoxDecoration(
+              color: Colors.green.withValues(alpha: 0.14),
+              borderRadius: BorderRadius.circular(8),
+              border: Border.all(
+                color: Colors.green.withValues(alpha: 0.4),
+              ),
+            ),
+            child: Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Icon(
+                  Icons.check_circle_outline,
+                  color: Colors.green.shade500,
+                  size: 18,
+                ),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    _step4InfoMessage!,
+                    style: theme.textTheme.bodySmall?.copyWith(
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ],
         Text(
           'Gestion de l\'URL de la caméra. Choisir une des options :',
           style: theme.textTheme.titleSmall?.copyWith(
@@ -1486,6 +1797,18 @@ class _AssociateCameraDialogState
                       labelText: 'IP publique fixe',
                       hintText: '203.0.113.42',
                       hintStyle: TextStyle(color: hintColor),
+                      suffixIcon: _publicIpLoading && fixedIpTrimmed.isEmpty
+                          ? const Padding(
+                              padding: EdgeInsets.all(12),
+                              child: SizedBox(
+                                width: 16,
+                                height: 16,
+                                child: CircularProgressIndicator(
+                                  strokeWidth: 2,
+                                ),
+                              ),
+                            )
+                          : null,
                       errorText: fixedIpTrimmed.isNotEmpty &&
                               !IpResolverClient.isValidIpAddress(
                                 fixedIpTrimmed,
@@ -1534,8 +1857,9 @@ class _AssociateCameraDialogState
                 contentPadding: EdgeInsets.zero,
                 dense: true,
                 title: Text(
-                  'Expérimental : l\'application OpenQiara enregistre automatiquement mon IP publique. '
-                  'Dans le cas d\'une IP dynamique, renouveler l\'association avec la caméra quand l\'IP aura été modifiée par l\'opérateur.',
+                  'Je possède une IP publique dynamique\n'
+                  'L\'application OpenQiara enregistre automatiquement l\'IP publique active tant que le téléphone est sur le Wi-Fi du domicile\n'
+                  'Ne garantit pas l\'accès au système d\'alarme lorsque le téléphone est hors domicile et que l\'IP dynamique a changé depuis le départ du domicile (expérimental).',
                 ),
               ),
             ],
@@ -1598,6 +1922,8 @@ class _AssociateCameraDialogState
               color: hintColor,
             ),
             helperText: '32 caractères hexadécimaux (8 blocs de 4)',
+            errorText: _duplicateIdError,
+            errorMaxLines: 4,
             border: const OutlineInputBorder(),
           ),
           onChanged: (_) => setState(() {}),
@@ -1611,6 +1937,11 @@ class _AssociateCameraDialogState
     final theme = Theme.of(context);
     final scheme = theme.colorScheme;
     final hintColor = scheme.onSurfaceVariant.withValues(alpha: 0.45);
+    final introText = widget.isSecondary
+        ? 'Vérifiez que vous êtes bien connecté au même réseau Wi-Fi que la caméra OpenQiara'
+        : 'Vérifiez que vous êtes bien connecté au même réseau Wi-Fi que la caméra OpenQiara.\n'
+            'Si l\'adresse IP locale de la caméra (192.xxx.xxx.xxx) n\'est pas renseignée, '
+            'l\'application essaiera de la rechercher automatiquement';
 
     return Column(
       mainAxisSize: MainAxisSize.min,
@@ -1623,9 +1954,7 @@ class _AssociateCameraDialogState
             const SizedBox(width: 10),
             Expanded(
               child: Text(
-                'Vérifiez que vous êtes bien connecté au même réseau Wi-Fi que la caméra OpenQiara.\n'
-                'Si l\'adresse IP locale de la caméra (192.xxx.xxx.xxx) n\'est pas renseignée, '
-                'l\'application essaiera de la rechercher automatiquement',
+                introText,
                 style: theme.textTheme.bodyMedium,
               ),
             ),
@@ -1638,13 +1967,16 @@ class _AssociateCameraDialogState
           keyboardType: TextInputType.url,
           textInputAction: TextInputAction.done,
           decoration: InputDecoration(
-            labelText: 'IP locale de la caméra (optionnel)',
+            labelText: widget.isSecondary
+                ? 'IP locale de la caméra'
+                : 'IP locale de la caméra (optionnel)',
             floatingLabelBehavior: FloatingLabelBehavior.always,
             prefixText: 'http://',
             hintText: '192.168.1.50',
             hintStyle: TextStyle(color: hintColor),
             helperText: 'Exemple : 192.168.1.50',
             errorText: _localIpValidationError,
+            errorMaxLines: 4,
             border: const OutlineInputBorder(),
           ),
           onChanged: (_) {
@@ -1694,7 +2026,7 @@ class _AssociateCameraDialogState
     final natInstructions =
         'Veuillez paramétrer la redirection de port (NAT, port forwarding) suivante dans votre routeur ou votre box opérateur :\n'
         '- Nom : openqiara\n'
-        '- Port externe : 8353\n'
+        '- Port externe : ${widget.externalPort}\n'
         '- Port interne : 80\n'
         '- Équipement : $_validatedLocalCameraIp\n'
         '- Protocole : TCP';
@@ -1747,7 +2079,7 @@ class _AssociateCameraDialogState
             CircularProgressIndicator(),
             SizedBox(height: 14),
             Text(
-              'Déclaration de la caméra auprès du service OpenQiara...',
+              'Détection de l\'adresse IP publique...',
               textAlign: TextAlign.center,
             ),
           ],
@@ -1828,7 +2160,7 @@ class _AssociateCameraDialogState
             child: const Text('Annuler'),
           ),
           FilledButton(
-            onPressed: _isIdValid ? _validateStep1Id : null,
+            onPressed: _canValidateStep1 ? _validateStep1Id : null,
             child: const Text('Valider'),
           ),
         ];
@@ -1897,6 +2229,8 @@ class _AssociateCameraDialogState
                   connectionMode: _finalMode,
                   directBaseUrl: _finalDirectBaseUrl,
                   localCameraIp: _validatedLocalCameraIp,
+                  externalPort: _finalExternalPort,
+                  autoUpdate: _syncedAutoUpdate,
                 ),
               ),
               child: const Text('Terminer'),
@@ -1922,7 +2256,11 @@ class _AssociateCameraDialogState
         crossAxisAlignment: CrossAxisAlignment.start,
         mainAxisSize: MainAxisSize.min,
         children: [
-          const Text('Associer la caméra OpenQiara'),
+          Text(
+            widget.isSecondary
+                ? 'Associer une caméra secondaire'
+                : 'Associer la caméra OpenQiara',
+          ),
           const SizedBox(height: 4),
           Text(
             _stepSubtitle,
